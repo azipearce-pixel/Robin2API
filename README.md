@@ -30,8 +30,8 @@
 1. 登录 <https://dashboard.render.com/>。
 2. 点击 **New → Blueprint**。
 3. 连接 GitHub，并选择刚刚 Fork 的仓库。
-4. Render 会读取仓库根目录的 `render.yaml`。确认服务配置后点击部署。
-5. 等待第一次构建和部署完成。第一次构建需要编译 Go 程序，耗时会比之后的重部署稍长。
+4. Render 会读取仓库根目录的 `render.yaml`。在首次 Blueprint 创建流程中，Render 会要求你填写 `ROBIN_ADMIN_PASSWORD`。请在这里设置一个至少 6 位的强密码；该值只填写在 Render，不要写进 GitHub 文件。
+5. 确认服务配置后点击部署，等待第一次构建和部署完成。第一次构建需要编译 Go 程序，耗时会比之后的重部署稍长。
 
 当前 `render.yaml` 默认使用：
 
@@ -48,15 +48,17 @@
 
 如果希望选择其他地区，请在首次部署前编辑 `render.yaml` 的 `region`。Render 服务创建后不能直接切换地区，通常需要新建服务并迁移数据。
 
-## 三、打开管理后台并设置管理员密码
+## 三、打开管理后台
 
-部署成功后，请尽快打开管理后台完成首次设置。首次密码初始化前，不要把服务公开地址分享给其他人。
+管理员密码已在创建 Render Blueprint 时通过 `ROBIN_ADMIN_PASSWORD` 设置，不需要等部署完成后再初始化。
 
 在 Render 服务页面找到 **URL**，例如：
 
 `https://你的服务名.onrender.com`
 
-先打开根地址。首次进入时按照页面提示设置管理员密码。建议使用独立、长度较长的密码，不要与 GitHub、Google 或其他网站共用。
+打开根地址，使用部署时填写的 `ROBIN_ADMIN_PASSWORD` 登录管理后台。建议使用独立、长度较长的密码，不要与 GitHub、Google 或其他网站共用。
+
+**重要：** Robin2API 启动时会读取 `ROBIN_ADMIN_PASSWORD` 并写入管理密码。如果以后要更换管理员密码，请在 Render 的 Environment 页面修改这个变量并重新部署；否则下次重启时，环境变量中的旧值会再次覆盖后台修改的密码。
 
 健康检查地址为：
 
@@ -113,6 +115,7 @@
 | `ROBIN_PROXY` | Robin2API 专用出站代理，例如 `http://用户名:密码@代理主机:端口` 或 `socks5://代理主机:端口` |
 | `ROBIN_OAUTH_CLIENT_ID` | 可选：自定义 Google OAuth Client ID |
 | `ROBIN_OAUTH_CLIENT_SECRET` | 可选：与自定义 Client ID 配套的 OAuth Client Secret |
+| `ROBIN_ADMIN_PASSWORD` | 管理后台登录密码；首次 Blueprint 部署时填写，至少 6 位 |
 
 添加或修改环境变量后，按 Render 提示重新部署。代理地址必须是 Render 云端能够访问的地址；`127.0.0.1`、`localhost` 或你电脑的局域网地址都不是可用的云端代理地址。
 
@@ -141,6 +144,7 @@
 ## 重要安全提醒
 
 - 不要把 Google OAuth 回调 URL、账号令牌、API Key、管理员密码提交到 GitHub 或发给他人。
+- `ROBIN_ADMIN_PASSWORD` 是管理后台密码；SillyTavern 使用的 `vk-...` API Key 需要登录后台后单独创建。
 - 管理后台和 API 都会通过公网访问，请设置强管理员密码，并只把 API Key 配置在自己的客户端。
 - 不要将管理后台或账号池公开给陌生人使用。
 - 本部署包只增加 Docker / Render 部署层，不改变 Robin2API 上游接口协议与核心账号调度逻辑。有关功能边界和合规要求，请同时阅读原项目 README 与 LICENSE。
