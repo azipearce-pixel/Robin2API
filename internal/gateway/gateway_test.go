@@ -234,8 +234,13 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	}
 	_ = json.NewDecoder(liveModelsResp.Body).Decode(&liveModelsBody)
 	liveModelsResp.Body.Close()
-	if len(liveModelsBody.Data) != 16 { // 4 canonical models + 4 variants for each of 3 reasoning models
-		t.Fatalf("expected 16 live models for Pro account (including effort variants, excluding Ultra-only gemini-carbon), got %d: %+v", len(liveModelsBody.Data), liveModelsBody.Data)
+	if len(liveModelsBody.Data) != 4 { // only the 4 eligible base models; no synthetic effort variants
+		t.Fatalf("expected 4 base models for Pro account (excluding Ultra-only gemini-carbon), got %d: %+v", len(liveModelsBody.Data), liveModelsBody.Data)
+	}
+	for _, model := range liveModelsBody.Data {
+		if strings.Contains(model.ID, "@") {
+			t.Fatalf("/v1/models must not expose synthetic effort variants, got %q", model.ID)
+		}
 	}
 
 	refreshModelsResp := adminDo(http.MethodPost, "/api/console/models/refresh", nil)
@@ -619,16 +624,13 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 			Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: tierCase.status, Tier: tierCase.tier},
 		})
 		got := listModels()
-		if len(got) != 11 || got["gemini-neon"].UpstreamEffort != "" || got["gemini-carbon"].UpstreamEffort != "" {
-			t.Fatalf("tier=%s expected 3 canonical models plus 8 reasoning variants (auto/flash-lite/hydrogen), got %+v", tierCase.tier, got)
+		if len(got) != 3 || got["gemini-neon"].UpstreamEffort != "" || got["gemini-carbon"].UpstreamEffort != "" {
+			t.Fatalf("tier=%s expected exactly 3 eligible base models without effort variants, got %+v", tierCase.tier, got)
 		}
-		for _, id := range []string{"gemini-hydrogen@none", "gemini-hydrogen@low", "gemini-hydrogen@medium", "gemini-hydrogen@high", "gemini-flash-lite@low"} {
-			if _, ok := got[id]; !ok {
-				t.Fatalf("tier=%s missing selectable effort model %q", tierCase.tier, id)
+		for id := range got {
+			if strings.Contains(id, "@") {
+				t.Fatalf("tier=%s must not expose synthetic effort variant %q", tierCase.tier, id)
 			}
-		}
-		if _, ok := got["gemini-auto@high"]; ok {
-			t.Fatalf("tier=%s must not expose reasoning variants for gemini-auto", tierCase.tier)
 		}
 		if _, ok := got["gemini-auto"]; !ok {
 			t.Fatalf("tier=%s missing gemini-auto", tierCase.tier)
@@ -657,8 +659,13 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
 	})
 	proModels := listModels()
-	if len(proModels) != 16 {
-		t.Fatalf("pro tier expected 4 canonical models plus 12 reasoning variants, got %+v", proModels)
+	if len(proModels) != 4 {
+		t.Fatalf("pro tier expected exactly 4 eligible base models, got %+v", proModels)
+	}
+	for id := range proModels {
+		if strings.Contains(id, "@") {
+			t.Fatalf("pro tier must not expose synthetic effort variant %q", id)
+		}
 	}
 	if _, hasCarbon := proModels["gemini-carbon"]; hasCarbon {
 		t.Fatal("pro tier must hide gemini-carbon")
@@ -686,11 +693,13 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		return nil
 	})
 	ultraModels := listModels()
-	if len(ultraModels) != 22 { // 5 canonical + 16 reasoning variants + 1 alias
-		t.Fatalf("ultra tier + 1 alias expected 22 models, got %+v", ultraModels)
+	if len(ultraModels) != 6 { // 5 canonical base models + 1 user-defined alias
+		t.Fatalf("ultra tier + 1 alias expected exactly 6 models, got %+v", ultraModels)
 	}
-	if ultraModels["gemini-neon@low"].DefaultEffort != "low" || ultraModels["gemini-carbon@high"].DefaultEffort != "high" {
-		t.Fatalf("expected selectable fixed-effort model entries, neon@low=%+v carbon@high=%+v", ultraModels["gemini-neon@low"], ultraModels["gemini-carbon@high"])
+	for id := range ultraModels {
+		if strings.Contains(id, "@") {
+			t.Fatalf("ultra tier must not expose synthetic effort variant %q", id)
+		}
 	}
 	if ultraModels["gemini-neon"].DefaultEffort != "low" || ultraModels["gemini-neon"].UpstreamEffort != "high" {
 		t.Fatalf("unexpected gemini-neon efforts: %+v", ultraModels["gemini-neon"])

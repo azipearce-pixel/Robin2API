@@ -374,7 +374,7 @@
         <div class="section-head">
           <div>
             <h2>模型列表</h2>
-            <p class="section-sub">支持通过控制台下拉框、请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 或「模型名@档位」指定思考强度。SillyTavern 的模型列表会额外显示 <code>@none</code> / <code>@low</code> / <code>@medium</code> / <code>@high</code> 可选项（上游「中 / 高」均映射为扩展思考档 2）。</p>
+            <p class="section-sub">SillyTavern 只显示基础模型，不会额外生成一堆档位后缀选项；选择基础模型后，自动使用这里设置的默认思考档位。也支持请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 覆盖，或手动使用「模型名@档位」临时指定（上游「中 / 高」均映射为扩展思考档 2）。</p>
           </div>
           <div class="head-actions">
             <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
