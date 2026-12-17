@@ -246,6 +246,28 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			DefaultReasoningEffort:         m.DefaultReasoningEffort,
 			UpstreamDefaultReasoningEffort: m.UpstreamDefaultReasoningEffort,
 		})
+
+		// SillyTavern and other clients discover selectable models from /v1/models.
+		// Publish explicit effort variants for canonical reasoning models so users
+		// can pick a fixed per-request effort directly from the client's model list.
+		// The request resolver already accepts these IDs and strips the suffix.
+		// Do not create variants for gemini-auto or custom aliases.
+		if m.Reasoning && m.AliasOf == "" {
+			for _, effort := range []string{"none", "low", "medium", "high"} {
+				data = append(data, modelObj{
+					ID:                             m.ID + "@" + effort,
+					Object:                         "model",
+					Created:                        now,
+					OwnedBy:                        "robin2api",
+					Name:                           m.Name + " (" + effort + ")",
+					ContextWindow:                  m.ContextWindow,
+					MaxTokens:                      m.MaxTokens,
+					Reasoning:                      true,
+					DefaultReasoningEffort:         effort,
+					UpstreamDefaultReasoningEffort: m.UpstreamDefaultReasoningEffort,
+				})
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
