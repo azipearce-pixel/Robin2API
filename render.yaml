@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: robin2api-render
+    runtime: docker
+    plan: 0.5c-512mb
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: ROBIN_DATA_DIR
+        value: /var/data
+      - key: ROBIN_LOG_LEVEL
+        value: info
+    disk:
+      name: robin2api-data
+      mountPath: /var/data
+      sizeGB: 1
