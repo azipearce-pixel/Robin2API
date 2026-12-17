@@ -1,8 +1,21 @@
-# Robin2API · Render 云端部署版
+# Robin2API · Render 云端部署版（同步上游 v1.2.0）
 
 本项目基于 [VVVVVVVILK/Robin2API](https://github.com/VVVVVVVILK/Robin2API)，增加 Render Docker 部署配置。目标是让 SillyTavern 直接连接云端 Gemini 网关：**日常使用时不需要在自己的电脑上常驻 Robin2API、浏览器后台或本地 VPN。**
 
 > 本项目与 Google、OpenAI、Anthropic 等上游平台没有官方关联。请自行阅读并遵守 Robin2API 原项目的许可证、免责声明及上游服务条款。仅将自己的账号用于个人用途，不要公开分享账号池或 API 密钥。
+
+## 已同步的上游 v1.2.0 功能
+
+本部署版已合并上游 `v1.2.0` 的核心代码、Web 管理后台和 Android 客户端更新，同时保留 Render Docker 部署适配。主要新增内容包括：
+
+- **思考档位全链路控制**：支持 `none / low / medium / high`；支持控制台按模型设置默认档位、模型名 `@档位`（兼容 `-low/-medium/-high/-off/-none`）以及请求体显式参数覆盖，并按优先级解析。`gemini-auto` 等不支持思考档位的模型会自动忽略该设置。
+- **Token 用量统计**：统计 OpenAI、Responses、Anthropic 和 MCP 协议的请求及输入、输出、缓存 Token，按日与模型聚合，保留近 30 天数据和最近调用流水；后台提供查看与清空功能。
+- **版本更新检查**：控制台可查看最新 GitHub Release 与更新说明，也可手动检查。
+- **升级后重新探活**：检测到版本升级或账号套餐未确认时，后台重新探测订阅与配额，并清理旧版 `rejected` 模型拦截标记（保留 `verified` 记录）。
+- **套餐等级与模型路由**：根据已确认的 `free / plus / pro / ultra` 套餐等级及实测模型验证记录决定账号是否承接目标模型。
+- **旧版数据兼容**：沿用 `state.json` 持久化数据，并兼容旧版状态文件。
+
+升级后请保留 Render 持久化磁盘中的 `/var/data`，不要删除或清空该目录；其中保存着账号授权信息、API 密钥及管理设置。首次启动新版本时，升级探活会在后台进行，完成情况可在管理后台与服务日志中查看。
 
 ## 部署结构
 
@@ -12,18 +25,18 @@
 
 **注意：** 云端直连是否成功取决于 Render 机房到 Google 服务的网络连通性和账号权限。部署在 Render 并不等于保证所有地区、所有账号都一定能访问。如果 Render 到 Google 的连接失败，需要检查服务日志、换一个 Render 区域，或在 Render 环境变量中配置一个云端可访问的出站代理；不需要把你电脑上的本地代理地址填进去。
 
-## 一、Fork 项目并添加部署文件
+## 一、更新 GitHub Fork 仓库
 
-1. 打开原项目：<https://github.com/VVVVVVVILK/Robin2API>。
-2. 点击右上角 **Fork**，将项目 Fork 到自己的 GitHub 账号。
-3. 下载本部署包并解压。
-4. 将部署包中的以下文件放到 Fork 仓库的**根目录**：
-   - `Dockerfile`
-   - `docker-entrypoint.sh`
-   - `render.yaml`
-   - `.dockerignore`
-   - `README.md`（用本文件替换原 README，或自行合并说明）
-5. 提交并推送到 GitHub。不要把自己的账号令牌、`data/`、`config.json` 或其他密钥文件提交到仓库。
+如果你已经部署了自己的 Robin2API Render Fork：
+
+1. 打开你自己的 GitHub Fork 仓库。
+2. 下载本更新包并解压，进入其中的 `Robin2API-main/` 目录。
+3. 将该目录内的**全部文件和文件夹**覆盖/更新到 GitHub 仓库根目录（不要把 `Robin2API-main` 这一层目录再套进去）。其中包括上游 v1.2.0 的 Go 源码、Web 管理后台、Android 客户端，以及 `Dockerfile`、`docker-entrypoint.sh`、`render.yaml`、`.dockerignore` 等 Render 部署文件。
+4. 提交并推送到 GitHub，Render 检测到提交后会按 `render.yaml` 自动重新构建和部署。
+
+如果你还没有 Fork，可先 Fork 原项目 <https://github.com/VVVVVVVILK/Robin2API>，再按以上步骤将更新包中的全部内容放到仓库根目录。
+
+**升级时不要删除 Render 服务上的持久化磁盘，也不要清空 `/var/data`。** 账号授权、API 密钥和管理设置保存在该磁盘中；本更新包不包含你的运行数据。不要把自己的账号令牌、`data/`、`config.json` 或其他密钥文件提交到 GitHub。
 
 ## 二、在 Render 创建服务
 

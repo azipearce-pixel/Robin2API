@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="cyber-dark">
+<html lang="zh-CN" data-theme="paper-light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#171629">
+  <meta name="theme-color" content="#ece5d5">
   <title>ROBIN2API · 控制台</title>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=DM+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700;900&display=swap">
   <link rel="stylesheet" href="/style.css">
@@ -24,8 +24,9 @@
         <button class="tab-btn" data-tab="settings" type="button">系统设置</button>
       </div>
       <div class="nav-right">
-        <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暗夜赛博（点击切换）" aria-label="切换界面主题">☾</button>
-        <span class="nav-pill" id="navVersion">v1.1.0</span>
+        <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
+        <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暖纸浅色（点击切换）" aria-label="切换界面主题">☀</button>
+        <span class="nav-pill" id="navVersion">v1.2.0</span>
         <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
       </div>
     </nav>
@@ -68,6 +69,11 @@
 
   <!-- 主控制台（6 个独立单页 Tab） -->
   <main id="appView" hidden>
+    <!-- 手机端 / Android WebView 发现新版轻量横幅 -->
+    <div class="mobile-update-banner" id="mobileUpdateBanner" hidden>
+      <div class="mub-text" id="mobileUpdateText">发现新版本可用</div>
+      <button class="btn-mini-accent mub-btn" id="btnMobileUpdateView" type="button">查看更新</button>
+    </div>
 
     <!-- TAB 1: 系统概览（紧凑一屏全览） -->
     <section class="tab-panel active" id="tab-overview">
@@ -198,6 +204,83 @@
           </div>
           <div class="endpoint-list" id="endpointList"></div>
         </section>
+
+        <!-- 底部通栏看板: Token 消耗统计（纯原生 SVG + 7/14/30天切换） -->
+        <section class="ov-endpoints-card usage-board-card" id="usageBoardCard">
+          <div class="panel-head-row usage-head">
+            <div>
+              <h3>Token 消耗统计</h3>
+              <span class="ov-ep-hint" id="usageSubHint">统计 OpenAI / Responses / Anthropic / MCP 成功调用估算 Token</span>
+            </div>
+            <div class="usage-controls">
+              <div class="usage-days-pills" id="usageDaysPills">
+                <button class="lvl-btn active" data-days="7" type="button">7 天</button>
+                <button class="lvl-btn" data-days="14" type="button">14 天</button>
+                <button class="lvl-btn" data-days="30" type="button">30 天</button>
+              </div>
+              <button class="btn-mini-badge" id="btnClearUsage" type="button">清空记录</button>
+            </div>
+          </div>
+
+          <div class="usage-kpi-grid">
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">总请求数</span>
+              <strong class="usage-kpi-val" id="usageKpiReqs">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiReqsSub">今日 0 次</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输入 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiIn">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiInSub">累计 0</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输出 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiOut">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiOutSub">总计 0</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">缓存命中 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiCached">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiCachedSub">命中率 0.0%</span>
+            </div>
+          </div>
+
+          <div class="usage-viz-grid">
+            <div class="usage-sub-box">
+              <div class="usage-sub-head">
+                <strong>每日消耗趋势</strong>
+                <div class="usage-legend">
+                  <span class="ul-item"><i class="ul-dot in"></i>输入</span>
+                  <span class="ul-item"><i class="ul-dot out"></i>输出</span>
+                </div>
+              </div>
+              <div class="usage-chart-wrap" id="usageChartWrap">
+                <div class="usage-empty">暂无统计数据</div>
+              </div>
+              <div class="usage-tooltip" id="usageTooltip" hidden></div>
+            </div>
+
+            <div class="usage-sub-box">
+              <div class="usage-sub-head">
+                <strong>按模型消耗占比</strong>
+                <span class="key-meta" id="usageModelCount">0 个模型</span>
+              </div>
+              <div class="usage-model-list" id="usageModelList">
+                <div class="usage-empty">暂无模型消耗记录</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="usage-recent-box">
+            <div class="usage-sub-head">
+              <strong>最近调用明细</strong>
+              <span class="key-meta" id="usageRecentCount">最多保留最近 50 条</span>
+            </div>
+            <div class="usage-recent-list" id="usageRecentList">
+              <div class="usage-empty">暂无调用明细</div>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
 
@@ -291,6 +374,7 @@
         <div class="section-head">
           <div>
             <h2>模型列表</h2>
+            <p class="section-sub">支持通过控制台下拉框、请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 或「模型名@档位」指定思考强度（上游「中 / 高」均映射为扩展思考档 2）。</p>
           </div>
           <div class="head-actions">
             <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
@@ -432,6 +516,19 @@
         </div>
         <p class="save-toast" id="settingsToast" hidden></p>
 
+        <div class="panel-surface pw-card update-settings-card">
+          <div class="update-settings-head">
+            <div>
+              <h3>软件版本与更新检查</h3>
+              <p class="key-meta">当前版本：<strong id="setCurrentVersion">v1.2.0</strong> · <span id="updateCheckMeta">尚未检查更新</span></p>
+            </div>
+            <div class="update-settings-actions">
+              <button class="btn-outline" id="btnCheckUpdate" type="button">检查更新 ↻</button>
+              <button class="btn-accent" id="btnOpenUpdateModal" type="button" hidden>查看新版本 ↗</button>
+            </div>
+          </div>
+        </div>
+
         <div class="panel-surface pw-card">
           <h3>修改管理员登录密码</h3>
           <form id="changePwForm" class="pw-grid">
@@ -454,7 +551,7 @@
         <div class="panel-surface mobile-app-card" id="mobileAppCard">
           <h3>界面与登录</h3>
           <div class="mobile-app-actions">
-            <button class="btn-outline" id="btnMobileThemeSwitch" type="button">切换主题（暗夜赛博）</button>
+            <button class="btn-outline" id="btnMobileThemeSwitch" type="button">☀ 切换主题（暖纸浅色）</button>
             <button class="btn-badge" id="btnMobileLogout" type="button">退出管理台登录</button>
           </div>
         </div>
@@ -559,6 +656,27 @@
         <button class="btn-accent" id="btnQuotaModalRefresh" type="button">立即刷新额度 ↻</button>
         <button class="close-ticket" id="btnCloseQuotaModal" type="button">关闭</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：软件更新详情 -->
+  <dialog id="updateDialog">
+    <div class="ticket update-modal">
+      <button class="dialog-close-x" id="btnUpdateDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <div class="ticket-icon">✦</div>
+      <h2 id="updateModalTitle">发现新版本</h2>
+      <div class="update-ver-row">
+        <span class="pill" id="updateCurVer">v1.2.0</span>
+        <span class="update-arrow">→</span>
+        <span class="pill tier-pro" id="updateLatestVer">v1.2.0</span>
+      </div>
+      <p class="update-meta" id="updateReleaseMeta"></p>
+      <pre class="update-notes" id="updateReleaseNotes">暂无更新说明。</pre>
+      <div class="ticket-actions">
+        <button class="btn-accent" id="btnUpdateDownload" type="button">前往下载 ↗</button>
+        <button class="close-ticket" id="btnCloseUpdateModal" type="button">稍后再说</button>
+      </div>
+      <p class="update-fallback-tip">提示：安卓覆盖安装后如遇调用报错或套餐显示异常，请卸载旧版后重新安装新版并重新添加账号即可恢复。</p>
     </div>
   </dialog>
 

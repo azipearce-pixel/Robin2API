@@ -345,12 +345,12 @@ func BuildTurnWire(opts TurnOptions) ([]byte, error) {
 
 // OutputShape 记录响应中非正文辅助通道的观测形态。
 type OutputShape struct {
-	ShareableTextBytes  int
-	ThoughtsPresent     bool
-	ThoughtBytes        int
-	StructuredPresent   bool
-	RefusalPresent      bool
-	CompletenessState   *uint64
+	ShareableTextBytes int
+	ThoughtsPresent    bool
+	ThoughtBytes       int
+	StructuredPresent  bool
+	RefusalPresent     bool
+	CompletenessState  *uint64
 }
 
 // GenerateFrame 保存单帧 ProcessQuery 响应（扩展 1003）解码出的核心字段。

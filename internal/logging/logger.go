@@ -58,9 +58,9 @@ type Entry struct {
 
 // Stats 汇总运行期日志异常计数。
 type Stats struct {
-	Total      int   `json:"total"`
-	WarnCount  int64 `json:"warn_count"`
-	ErrorCount int64 `json:"error_count"`
+	Total      int    `json:"total"`
+	WarnCount  int64  `json:"warn_count"`
+	ErrorCount int64  `json:"error_count"`
 	Level      string `json:"level"`
 }
 
@@ -113,10 +113,14 @@ func (l *Logger) LevelString() string {
 	return strings.ToLower(l.level.String())
 }
 
-func (l *Logger) Debug(module, format string, args ...any) { l.log(LevelDebug, module, format, args...) }
-func (l *Logger) Info(module, format string, args ...any)  { l.log(LevelInfo, module, format, args...) }
-func (l *Logger) Warn(module, format string, args ...any)  { l.log(LevelWarn, module, format, args...) }
-func (l *Logger) Error(module, format string, args ...any) { l.log(LevelError, module, format, args...) }
+func (l *Logger) Debug(module, format string, args ...any) {
+	l.log(LevelDebug, module, format, args...)
+}
+func (l *Logger) Info(module, format string, args ...any) { l.log(LevelInfo, module, format, args...) }
+func (l *Logger) Warn(module, format string, args ...any) { l.log(LevelWarn, module, format, args...) }
+func (l *Logger) Error(module, format string, args ...any) {
+	l.log(LevelError, module, format, args...)
+}
 
 func (l *Logger) log(lv Level, module, format string, args ...any) {
 	l.mu.Lock()

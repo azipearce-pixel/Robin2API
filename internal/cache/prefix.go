@@ -46,16 +46,16 @@ type ChatMessage struct {
 
 // PlanInput 携带判定前缀缓存是否可命中或写入种子所需的请求上下文。
 type PlanInput struct {
-	Model          string
-	ThinkingLevel  int
-	Messages       []ChatMessage
-	Policy         *toolproto.Policy
-	StoreDisabled  bool
-	HasImages      bool
-	HasStructured  bool
-	NativeSearch   bool
-	NativeYoutube  bool
-	FullPromptLen  int
+	Model         string
+	ThinkingLevel int
+	Messages      []ChatMessage
+	Policy        *toolproto.Policy
+	StoreDisabled bool
+	HasImages     bool
+	HasStructured bool
+	NativeSearch  bool
+	NativeYoutube bool
+	FullPromptLen int
 }
 
 // ContinuationPlan 描述当前请求是否可复用已缓存会话游标或写入新游标。
@@ -321,14 +321,14 @@ type cursorEntry struct {
 
 // PrefixCache 是仅驻留内存、按进程随机 HMAC 隔离的单写租约会话游标缓存。
 type PrefixCache struct {
-	mu            sync.Mutex
-	secret        []byte
-	maxEntries    int
-	maxPerOwner   int
-	idleTTL       time.Duration
-	maxAge        time.Duration
-	maxTurns      int
-	now           func() time.Time
+	mu          sync.Mutex
+	secret      []byte
+	maxEntries  int
+	maxPerOwner int
+	idleTTL     time.Duration
+	maxAge      time.Duration
+	maxTurns    int
+	now         func() time.Time
 
 	ll            *list.List
 	byKey         map[string]*cursorEntry
