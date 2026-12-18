@@ -18,9 +18,9 @@ import (
 	"github.com/vilk/robin2api/internal/oauth"
 )
 
-// ModelVerification records per-model upstream verification or precondition rejection state.
+// ModelVerification records per-model upstream verification state (diagnostic only; never hides models).
 type ModelVerification struct {
-	State               string `json:"state"` // unverified | verified | rejected
+	State               string `json:"state"` // unverified | verified
 	CheckedAt           int64  `json:"checked_at,omitempty"`
 	Mode                int    `json:"mode,omitempty"`
 	AttributionVerified bool   `json:"attribution_verified,omitempty"`
@@ -50,21 +50,21 @@ type AccountRecord struct {
 
 // PublicAccountView strips sensitive tokens for safe JSON rendering in Admin UI and APIs.
 type PublicAccountView struct {
-	ID             string                       `json:"id"`
-	Email          string                       `json:"email"`
-	Label          string                       `json:"label"`
-	Enabled        bool                         `json:"enabled"`
-	HasRefresh     bool                         `json:"has_refresh"`
-	ExpiresAt      int64                        `json:"expires_at_ms"`
-	CreatedAt      string                       `json:"created_at"`
-	UpdatedAt      string                       `json:"updated_at"`
-	Subscription   oauth.SubscriptionInfo       `json:"subscription"`
-	Terms          oauth.TermsInfo              `json:"terms"`
-	Quota          oauth.QuotaInfo              `json:"quota"`
-	ModelStates    map[string]ModelVerification `json:"model_states"`
-	LastErrorCode  string                       `json:"last_error_code,omitempty"`
-	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
-	NeedsReconnect bool                         `json:"needs_reconnect"`
+	ID            string                       `json:"id"`
+	Email         string                       `json:"email"`
+	Label         string                       `json:"label"`
+	Enabled       bool                         `json:"enabled"`
+	HasRefresh    bool                         `json:"has_refresh"`
+	ExpiresAt     int64                        `json:"expires_at_ms"`
+	CreatedAt     string                       `json:"created_at"`
+	UpdatedAt     string                       `json:"updated_at"`
+	Subscription  oauth.SubscriptionInfo       `json:"subscription"`
+	Terms         oauth.TermsInfo              `json:"terms"`
+	Quota         oauth.QuotaInfo              `json:"quota"`
+	ModelStates   map[string]ModelVerification `json:"model_states"`
+	LastErrorCode string                       `json:"last_error_code,omitempty"`
+	LastErrorAt   int64                        `json:"last_error_at,omitempty"`
+	NeedsReconnect bool                        `json:"needs_reconnect"`
 }
 
 // APIKeyRecord stores a client bearer token (hash for auth + secret for local admin re-copy).
@@ -88,6 +88,7 @@ type Settings struct {
 	MaxRequestImages        int               `json:"max_request_images"`
 	QueueWaitMs             int               `json:"queue_wait_ms"`
 	QueueMaxPending         int               `json:"queue_max_pending"`
+	PostTextIdleGraceMs     int               `json:"post_text_idle_grace_ms"`
 	DowngradeBackoffRetries int               `json:"downgrade_backoff_retries"`
 	PrefixCacheEnabled      bool              `json:"prefix_cache_enabled"`
 	NativeYoutubeEnabled    bool              `json:"native_youtube_enabled"`
@@ -140,6 +141,7 @@ func DefaultSettings() Settings {
 		MaxRequestImages:        24,
 		QueueWaitMs:             0,
 		QueueMaxPending:         16,
+		PostTextIdleGraceMs:     30000,
 		DowngradeBackoffRetries: 0,
 		PrefixCacheEnabled:      false,
 		NativeYoutubeEnabled:    false,
@@ -203,13 +205,22 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 	if s.state.APIKeys == nil {
 		s.state.APIKeys = make(map[string]*APIKeyRecord)
 	}
-	// 向后兼容旧版 state.json：补齐空 map 防止空指针，完整保留原有 accounts / api_keys / subscription 数据。
+	// 向后兼容旧版 state.json：补齐空 map 防止空指针，完整保留原有 accounts / api_keys / subscription 数据；
+	// 同时一次性自愈清理历史上因报错残留的 ModelStates[m].State == "rejected"，避免升级后误锁模型。
+	healedRejected := false
 	for _, acc := range s.state.Accounts {
 		if acc == nil {
 			continue
 		}
 		if acc.ModelStates == nil {
 			acc.ModelStates = make(map[string]ModelVerification)
+		} else {
+			for mKey, ms := range acc.ModelStates {
+				if ms.State == "rejected" {
+					delete(acc.ModelStates, mKey)
+					healedRejected = true
+				}
+			}
 		}
 		if acc.Subscription.Status == "" && acc.Subscription.Tier == "" {
 			acc.Subscription = oauth.SubscriptionInfo{Source: "unknown", Status: "unqueried", Tier: "unknown"}
@@ -222,6 +233,9 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 		}
 	}
 	normalizeSettings(&s.state.Settings)
+	if healedRejected {
+		_ = s.saveLocked()
+	}
 	if envAdminPassword != "" {
 		s.setAdminPasswordLocked(strings.TrimSpace(envAdminPassword))
 		_ = s.saveLocked()
@@ -311,6 +325,9 @@ func normalizeSettings(cfg *Settings) {
 	}
 	if cfg.QueueMaxPending < 1 || cfg.QueueMaxPending > 32 {
 		cfg.QueueMaxPending = def.QueueMaxPending
+	}
+	if cfg.PostTextIdleGraceMs < 3000 || cfg.PostTextIdleGraceMs > 120000 {
+		cfg.PostTextIdleGraceMs = def.PostTextIdleGraceMs
 	}
 	if cfg.DowngradeBackoffRetries < 0 || cfg.DowngradeBackoffRetries > 2 {
 		cfg.DowngradeBackoffRetries = 0

@@ -16,20 +16,20 @@ import (
 )
 
 type responsesReq struct {
-	Model           string           `json:"model"`
-	Instructions    string           `json:"instructions,omitempty"`
-	Input           any              `json:"input"`
-	Tools           []map[string]any `json:"tools,omitempty"`
-	ToolChoice      any              `json:"tool_choice,omitempty"`
+	Model         string           `json:"model"`
+	Instructions  string           `json:"instructions,omitempty"`
+	Input         any              `json:"input"`
+	Tools         []map[string]any `json:"tools,omitempty"`
+	ToolChoice    any              `json:"tool_choice,omitempty"`
 	Text            map[string]any   `json:"text,omitempty"`
 	ReasoningEffort any              `json:"reasoning_effort,omitempty"`
 	Reasoning       map[string]any   `json:"reasoning,omitempty"`
 	ThinkingLevel   *int             `json:"thinking_level,omitempty"`
-	Stream          bool             `json:"stream"`
-	Store           *bool            `json:"store,omitempty"`
-	User            string           `json:"user,omitempty"`
-	NativeSearch    bool             `json:"native_search,omitempty"`
-	NativeYoutube   bool             `json:"native_youtube,omitempty"`
+	Stream        bool             `json:"stream"`
+	Store         *bool            `json:"store,omitempty"`
+	User          string           `json:"user,omitempty"`
+	NativeSearch  bool             `json:"native_search,omitempty"`
+	NativeYoutube bool             `json:"native_youtube,omitempty"`
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
@@ -230,8 +230,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = emitNamed("response.failed", map[string]any{
-			"type":  "response.failed",
-			"error": map[string]any{"message": err.Error()},
+			"type": "response.failed",
+			"error": map[string]any{
+				"code":    turnErrorCode(err),
+				"type":    openAIErrorType(err),
+				"message": err.Error(),
+			},
 		})
 		return
 	}

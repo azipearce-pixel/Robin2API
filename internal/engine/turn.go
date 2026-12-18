@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,12 +28,15 @@ import (
 
 // 流式收尾三档默认空闲宽限时长（可通过 Engine 实例字段覆写以便测试）。
 const (
-	// postCompleteGrace: 上游已返回 completed 且已有正文时，若长连接未发 EOF，快速收尾。
-	postCompleteGrace = 2 * time.Second
+	// postCompleteGrace: 上游已返回 completed 或 CompletenessState=2 且已有正文时，若长连接未发 EOF，快速收尾。
+	postCompleteGrace = 800 * time.Millisecond
+	// postCompleteCursorWaitGrace: 开启前缀缓存但尚未收到 1014 会话游标时的稍长收尾宽限。
+	postCompleteCursorWaitGrace = 2 * time.Second
 	// postToolIdleGrace: 已解析出完整 tool_call 且不在未闭合工具围栏内时，避免继续空等。
 	postToolIdleGrace = 6 * time.Second
-	// postTextIdleGrace: 上游已输出正文但既不发 completed 也不发 EOF 时，静默超过该时长主动收尾。
-	postTextIdleGrace = 40 * time.Second
+	// postTextIdleGrace: 上游已输出自然收尾正文但既不发 completed 也不发 EOF 时的默认静默宽限（半句/未闭合块自动放大）。
+	// 默认 30s 兼顾 SillyTavern 长剧情/段间停顿防误截断与挂死兜底，可在设置页按需下调。
+	postTextIdleGrace = 30 * time.Second
 )
 
 // ModelSpec 定义对外在 /v1/models 与 MCP 中暴露的模型元数据。
@@ -224,13 +228,6 @@ type TurnError struct {
 	PreconditionFail bool
 }
 
-func (e *TurnError) Error() string {
-	if e.Message != "" {
-		return e.Code + ": " + e.Message
-	}
-	return e.Code
-}
-
 // TurnRequest 表示引擎执行的内部标准回合请求。
 type TurnRequest struct {
 	OwnerID        string
@@ -271,19 +268,19 @@ type TurnResult struct {
 
 // Engine 负责编排账号凭据、HTTP/2 代理传输、前缀缓存、准入排队、图片上传与重试调度。
 type Engine struct {
-	Store             *store.Store
-	Dialer            *proxy.Dialer
-	Pool              *scheduler.AccountPool
-	Queue             *scheduler.AdmissionQueue
-	PrefixCache       *cache.PrefixCache
-	Uploader          *media.Uploader
-	RPC               *oauth.RobinRPCClient
-	HTTPClient        *http.Client
+	Store       *store.Store
+	Dialer      *proxy.Dialer
+	Pool        *scheduler.AccountPool
+	Queue       *scheduler.AdmissionQueue
+	PrefixCache *cache.PrefixCache
+	Uploader    *media.Uploader
+	RPC         *oauth.RobinRPCClient
+	HTTPClient  *http.Client
 	RobinOrigin       string
 	TokenURL          string        // 测试用令牌接口覆盖地址
-	PostCompleteGrace time.Duration // 可选覆盖 postCompleteGrace（<=0 时使用默认 2s）
+	PostCompleteGrace time.Duration // 可选覆盖 postCompleteGrace（<=0 时使用默认 800ms / 缺游标 2s）
 	PostToolIdleGrace time.Duration // 可选覆盖 postToolIdleGrace（<=0 时使用默认 6s）
-	PostTextIdleGrace time.Duration // 可选覆盖 postTextIdleGrace（<=0 时使用默认 40s）
+	PostTextIdleGrace time.Duration // 可选覆盖 postTextIdleGrace（<=0 时读取 Settings 或默认 30s，半句/未闭合块自动放大）
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
@@ -495,6 +492,7 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 	}()
 
 	triedAccounts := map[string]bool{activeRes.Account.ID: true}
+	termsRetried := map[string]bool{}
 	emptyRetries := 0
 	toolRecoveryRetries := 0
 	const maxToolRecoveryRetries = 1
@@ -555,20 +553,32 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 			continue
 		}
 
-		// 记录账号前置条件拒绝状态或硬额度耗尽冷却。
-		if turnErr.PreconditionFail {
-			_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
-				if a.ModelStates == nil {
-					a.ModelStates = make(map[string]store.ModelVerification)
+		// 若账号主服务条款尚未确认且触发前置条件拒绝（gRPC 9 / 412），先静默自动确认一次条款并立即重试。
+		if turnErr.PreconditionFail && !termsRetried[acc.ID] && acc.Terms.Status != "accepted" && e.RPC != nil {
+			termsRetried[acc.ID] = true
+			if tok, tokErr := e.EnsureValidAccessToken(ctx, acc.ID); tokErr == nil && tok != "" {
+				acceptCtx, acceptCancel := context.WithTimeout(ctx, 12*time.Second)
+				ti, acceptErr := e.RPC.AcceptMainTerms(acceptCtx, tok, "en")
+				acceptCancel()
+				if acceptErr == nil && ti.Status == "accepted" {
+					_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+						a.Terms = ti
+						return nil
+					})
+					acc.Terms = ti
+					forceFullReplay = true
+					continue
 				}
-				a.ModelStates[req.Model] = store.ModelVerification{
-					State:     "rejected",
-					CheckedAt: time.Now().UnixMilli(),
-					ErrorCode: "ROBIN_UPSTREAM_PRECONDITION",
-				}
-				return nil
-			})
+			}
 		}
+
+		// 仅记录最近诊断错误码（严禁写入 ModelStates="rejected" 永久锁死或隐藏模型）。
+		_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+			a.LastErrorCode = turnErr.Code
+			a.LastErrorModel = req.Model
+			a.LastErrorAt = time.Now().UnixMilli()
+			return nil
+		})
 		if turnErr.Code == "ROBIN_QUOTA_DEPLETED" {
 			e.Pool.MarkQuotaCooldown(acc.ID, req.Model, 2*time.Minute)
 		}
@@ -668,7 +678,9 @@ func (e *Engine) runSingleAttempt(
 		smartSelect = true
 	}
 
-	tempChat := !req.NativeYoutube
+	// Google 上游将 TemporaryChat (f31=1) 强锁为 mode 6 (Flash-Lite + thinking=1)，
+	// 默认以普通对话发起请求（省略字段 31），回合结束后对非续聊会话异步调用 DeleteConversation 清理。
+	tempChat := false
 	wireBody, err := wire.BuildTurnWire(wire.TurnOptions{
 		UserText:            promptText,
 		SystemText:          sysText,
@@ -693,7 +705,7 @@ func (e *Engine) runSingleAttempt(
 	}
 	httpReq, err := http.NewRequestWithContext(turnCtx, http.MethodPost, strings.TrimRight(origin, "/")+wire.RPCProcessQuery, bytes.NewReader(wireBody))
 	if err != nil {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: err.Error()}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: "网络/代理不可达，请检查梯子或代理配置：" + err.Error()}
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Content-Type", "application/grpc")
@@ -706,44 +718,47 @@ func (e *Engine) runSingleAttempt(
 		if ctx.Err() != nil {
 			return nil, &TurnError{Code: "ROBIN_CLIENT_ABORTED", Status: 499}
 		}
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: err.Error()}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: "网络/代理不可达，请检查梯子或代理连接：" + err.Error()}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429}
+		return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号"}
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: resp.StatusCode}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusUnauthorized, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权"}
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusForbidden, Message: classifyForbiddenMessage(extractGRPCMessage(resp))}
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DOWN", Status: 503}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DOWN", Status: 503, Message: "上游服务暂时不可用，请稍后重试"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_HTTP_ERR", Status: 502, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_HTTP_ERR", Status: 502, Message: fmt.Sprintf("上游返回异常 HTTP %d", resp.StatusCode)}
 	}
 
 	splitter := toolproto.NewSplitter(req.Policy, nil)
 	decoder := wire.NewStreamFrameDecoder(wire.MaxMessageBytes)
 
 	var (
-		rawTextSeen     string
-		emittedTextLen  int
-		committedText   strings.Builder
-		toolCalls       []toolproto.ParsedToolCall
-		responseStarted bool
-		lastConvID      string
-		lastContHandle  *wire.ContinuationHandle
-		observedMode    *uint64
-		observedAttr    string
-		modelCompleted  bool
-		lastShape       wire.OutputShape
-		maxThoughtBytes int
-		sawThoughts     bool
-		lastDowngrade   *uint64
-		lastFallback    *uint64
-		verifiedModel   bool
-		passiveQuota    *oauth.QuotaInfo
+		rawTextSeen      string
+		emittedTextLen   int
+		committedText    strings.Builder
+		toolCalls        []toolproto.ParsedToolCall
+		responseStarted  bool
+		lastConvID       string
+		lastContHandle   *wire.ContinuationHandle
+		observedMode     *uint64
+		observedAttr     string
+		modelCompleted   bool
+		lastShape        wire.OutputShape
+		maxThoughtBytes  int
+		sawThoughts      bool
+		lastDowngrade    *uint64
+		lastFallback     *uint64
+		verifiedModel    bool
+		passiveQuota     *oauth.QuotaInfo
 	)
 
 	mustEmitToolCall := req.Policy != nil && req.Policy.RequiresToolCall()
@@ -805,8 +820,12 @@ func (e *Engine) runSingleAttempt(
 		toolIdleGrace = e.PostToolIdleGrace
 	}
 	textIdleGrace := postTextIdleGrace
+	capTextIdleForProd := true
 	if e.PostTextIdleGrace > 0 {
 		textIdleGrace = e.PostTextIdleGrace
+		capTextIdleForProd = false
+	} else if cfgMs := e.Store.Settings().PostTextIdleGraceMs; cfgMs > 0 {
+		textIdleGrace = time.Duration(cfgMs) * time.Millisecond
 	}
 
 	var idleTimer *time.Timer
@@ -824,10 +843,14 @@ func (e *Engine) runSingleAttempt(
 		var d time.Duration
 		if modelCompleted && strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
 			d = completeGrace
+			if e.PostCompleteGrace <= 0 && e.Store.Settings().PrefixCacheEnabled && plan.Eligible && lastContHandle == nil {
+				d = postCompleteCursorWaitGrace
+			}
 		} else if hasClosedTool && !inOpenToolFence {
 			d = toolIdleGrace
 		} else if strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
-			d = textIdleGrace
+			tier := classifyTextIdleTier(rawTextSeen, req.ResponseFormat, mustEmitToolCall, hasClosedTool)
+			d = textIdleDurationForTier(textIdleGrace, tier, capTextIdleForProd)
 		}
 		if d > 0 {
 			idleTimer = time.NewTimer(d)
@@ -841,6 +864,7 @@ func (e *Engine) runSingleAttempt(
 	}()
 
 	earlyStop := false
+	idleCut := false
 readLoop:
 	for {
 		var chunk readChunk
@@ -853,6 +877,7 @@ readLoop:
 		case <-idleCh:
 			// 上游已返回 completed、已生成完整 tool_call 或正文静默超时但长连接未发 EOF，主动干净收尾避免卡死。
 			earlyStop = true
+			idleCut = true
 			cancel()
 			break readLoop
 		case <-turnCtx.Done():
@@ -863,6 +888,14 @@ readLoop:
 		}
 
 		if len(chunk.data) > 0 {
+			prevText := rawTextSeen
+			prevToolCount := len(toolCalls)
+			prevCompleted := modelCompleted
+			prevHadCont := lastContHandle != nil
+			prevThoughtBytes := maxThoughtBytes
+			prevPendingClose := splitter.HasPendingClosingFence()
+			prevInOpenToolFence := splitter.InToolFence() && !prevPendingClose
+
 			frames, err := decoder.Feed(chunk.data)
 			if err != nil {
 				return nil, &TurnError{Code: "ROBIN_FRAME_CORRUPT", Status: 502, ResponseStarted: responseStarted}
@@ -902,7 +935,7 @@ readLoop:
 					v := *gf.Fallback
 					lastFallback = &v
 				}
-				if gf.Completed {
+				if gf.Completed || (gf.Shape.CompletenessState != nil && *gf.Shape.CompletenessState == 2) {
 					modelCompleted = true
 				}
 				lastShape = gf.Shape
@@ -1003,7 +1036,18 @@ readLoop:
 					}
 				}
 			}
-			resetIdleTimer()
+			curPendingClose := splitter.HasPendingClosingFence()
+			curInOpenToolFence := splitter.InToolFence() && !curPendingClose
+			madeProgress := (rawTextSeen != prevText) ||
+				(len(toolCalls) != prevToolCount) ||
+				(modelCompleted != prevCompleted) ||
+				(maxThoughtBytes > prevThoughtBytes) ||
+				(curPendingClose != prevPendingClose) ||
+				(curInOpenToolFence != prevInOpenToolFence) ||
+				(modelCompleted && !prevHadCont && lastContHandle != nil)
+			if madeProgress || idleTimer == nil {
+				resetIdleTimer()
+			}
 		}
 		if chunk.err == io.EOF {
 			break readLoop
@@ -1032,14 +1076,18 @@ readLoop:
 				grpcStatus = parsed
 			}
 		}
+		grpcMsg := extractGRPCMessage(resp)
 		if grpcStatus == 8 {
-			return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, ResponseStarted: responseStarted}
+			return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号", ResponseStarted: responseStarted}
 		}
-		if grpcStatus == 7 || grpcStatus == 16 {
-			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 403, ResponseStarted: responseStarted}
+		if grpcStatus == 16 {
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 401, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权", ResponseStarted: responseStarted}
+		}
+		if grpcStatus == 7 {
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 403, Message: classifyForbiddenMessage(grpcMsg), ResponseStarted: responseStarted}
 		}
 		if grpcStatus == 9 {
-			return nil, &TurnError{Code: "ROBIN_UPSTREAM_PRECONDITION", Status: 412, PreconditionFail: true, ResponseStarted: responseStarted}
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_PRECONDITION", Status: 412, Message: classifyPreconditionMessage(grpcMsg), PreconditionFail: true, ResponseStarted: responseStarted}
 		}
 		if grpcStatus != 0 {
 			if lease != nil && !responseStarted {
@@ -1076,14 +1124,14 @@ readLoop:
 	if req.ResponseFormat != nil && len(toolCalls) == 0 {
 		validated, err := toolproto.ValidateStructuredOutput(finalText, req.ResponseFormat)
 		if err != nil {
-			return nil, &TurnError{Code: "ROBIN_STRUCTURED_SCHEMA_BAD", Status: 502, Message: err.Error(), ResponseStarted: responseStarted}
+			return nil, buildStructuredFailureError(finalText, lastShape.RefusalPresent, err, responseStarted)
 		}
 		finalText = validated
 	}
 
 	// 校验强制工具调用策略是否满足。
 	if err := req.Policy.ValidateCompletion(len(toolCalls)); err != nil {
-		return nil, &TurnError{Code: "ROBIN_TOOL_CALL_MISSING", Status: 502, Message: err.Error(), ResponseStarted: responseStarted}
+		return nil, buildToolMissingError(finalText, lastShape.RefusalPresent, err, responseStarted)
 	}
 
 	// 识别经确认的空回复（满足条件时允许自动重试一次）。
@@ -1096,13 +1144,7 @@ readLoop:
 		}
 		canRetryEmpty := modelCompleted && lastShape.ShareableTextBytes == 0 && !lastShape.StructuredPresent && !lastShape.RefusalPresent &&
 			(lastFallback == nil || *lastFallback == 0) && lastDowngrade == nil
-		return nil, &TurnError{
-			Code:            "ROBIN_EMPTY_REPLY",
-			Status:          502,
-			VerifiedEmpty:   canRetryEmpty,
-			EmptyReason:     reason,
-			ResponseStarted: responseStarted,
-		}
+		return nil, buildEmptyReplyError(reason, lastShape.RefusalPresent, lastDowngrade, canRetryEmpty, responseStarted)
 	}
 
 	// 推送剩余未发送的文本增量给流式回调。
@@ -1112,9 +1154,12 @@ readLoop:
 		}
 	}
 
-	// 持久化已验证的模型可用状态及响应内附带的被动额度信息。
-	if verifiedModel || passiveQuota != nil {
+	// 持久化已验证的模型可用状态、被动额度信息，并在恢复成功后清空历史诊断错误码。
+	if verifiedModel || passiveQuota != nil || acc.LastErrorCode != "" {
 		_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+			a.LastErrorCode = ""
+			a.LastErrorModel = ""
+			a.LastErrorAt = 0
 			if verifiedModel {
 				if a.ModelStates == nil {
 					a.ModelStates = make(map[string]store.ModelVerification)
@@ -1142,32 +1187,46 @@ readLoop:
 		})
 	}
 
-	// 回合结束后清理非临时媒体分析会话。
-	if req.NativeYoutube && lastConvID != "" {
-		go func(tok, cid string) {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanCancel()
-			_ = e.RPC.DeleteConversation(cleanCtx, tok, cid)
-		}(token, lastConvID)
-	}
-
-	// 仅在流干净结束且未发生幻觉抑制时提交前缀缓存游标。
+	// 仅在流干净结束（或已收到上游完成标记）且未发生幻觉抑制时提交前缀缓存游标，
+	// 避免静默截断的未完成会话游标污染后续续聊上下文。
 	savedBytes := int64(0)
-	if plan.Eligible && lastContHandle != nil && !splitter.Suppressed() {
+	keptForPrefixCache := false
+	if plan.Eligible && lastContHandle != nil && !splitter.Suppressed() && (!idleCut || modelCompleted) {
 		asstMsg := cache.ChatMessage{Role: "assistant", Content: finalText, ToolCalls: toolCalls}
 		nextHash := plan.ComputeNextPrefixHash(asstMsg)
 		if lease != nil {
 			if diff := int64(plan.FullPromptChars - plan.DeltaPromptChars); diff > 0 {
 				savedBytes = diff
 			}
-			_ = lease.Commit(nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, savedBytes)
+			if lease.Commit(nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, savedBytes) {
+				keptForPrefixCache = true
+			}
 		} else if plan.CanSeed && e.Store.Settings().PrefixCacheEnabled {
 			if e.PrefixCache.SaveTurnCursor(req.OwnerID, req.Partition, acc.ID, nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, seedGuard) {
+				keptForPrefixCache = true
 				if prefixState == "miss" {
 					prefixState = "seed"
 				}
 			}
 		}
+	}
+
+	// 非续聊的一次性普通会话在回合结束后异步调用 DeleteConversation 清理，避免塞满 Gemini App 历史列表。
+	if !keptForPrefixCache && lastConvID != "" && e.RPC != nil {
+		rpcClient := e.RPC
+		if rpcClient.Origin == "" && e.RobinOrigin != "" && e.RobinOrigin != wire.RobinOrigin {
+			cp := *rpcClient
+			cp.Origin = e.RobinOrigin
+			if e.HTTPClient != nil {
+				cp.HTTPClient = e.HTTPClient
+			}
+			rpcClient = &cp
+		}
+		go func(cli *oauth.RobinRPCClient, tok, cid string) {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			_ = cli.DeleteConversation(cleanCtx, tok, cid)
+		}(rpcClient, token, lastConvID)
 	}
 
 	finishReason := "stop"
@@ -1200,6 +1259,56 @@ readLoop:
 		ThoughtsPresent:        sawThoughts,
 		EffectiveThinkingLevel: req.ThinkingLevel,
 	}, nil
+}
+
+func extractGRPCMessage(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(resp.Trailer.Get("Grpc-Message"))
+	if raw == "" {
+		raw = strings.TrimSpace(resp.Header.Get("Grpc-Message"))
+	}
+	if raw == "" {
+		return ""
+	}
+	if decoded, err := url.QueryUnescape(raw); err == nil && decoded != "" {
+		return decoded
+	}
+	return raw
+}
+
+func isRegionRestrictionMsg(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{"location", "region", "country", "territory", "not available", "unsupported locale", "user location"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyForbiddenMessage(grpcMsg string) string {
+	if isRegionRestrictionMsg(grpcMsg) {
+		return "节点地区不受支持，请切换代理节点后重试"
+	}
+	if grpcMsg != "" {
+		return "上游拒绝访问（请检查节点地区或账号状态）：" + grpcMsg
+	}
+	return "节点地区不受支持或上游拒绝访问，请切换代理节点后重试"
+}
+
+func classifyPreconditionMessage(grpcMsg string) string {
+	if isRegionRestrictionMsg(grpcMsg) {
+		return "节点地区不受支持，请切换代理节点后重试"
+	}
+	if grpcMsg != "" {
+		return "服务条款未确认，请在账号操作台点击「确认服务条款」（" + grpcMsg + "）"
+	}
+	return "服务条款未确认，请在账号操作台点击「确认服务条款」后重试"
 }
 
 func verifyModelAttribution(spec ModelSpec, observedMode uint64, attribution string) *TurnError {

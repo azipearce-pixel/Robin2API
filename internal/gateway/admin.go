@@ -497,12 +497,13 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var patch struct {
-		LogLevel                *string            `json:"log_level"`
-		MaxConcurrent           *int               `json:"max_concurrent"`
-		MaxRequestImages        *int               `json:"max_request_images"`
-		QueueWaitMs             *int               `json:"queue_wait_ms"`
-		QueueMaxPending         *int               `json:"queue_max_pending"`
-		DowngradeBackoffRetries *int               `json:"downgrade_backoff_retries"`
+		LogLevel                *string `json:"log_level"`
+		MaxConcurrent           *int    `json:"max_concurrent"`
+		MaxRequestImages        *int    `json:"max_request_images"`
+		QueueWaitMs             *int    `json:"queue_wait_ms"`
+		QueueMaxPending         *int    `json:"queue_max_pending"`
+		PostTextIdleGraceMs     *int    `json:"post_text_idle_grace_ms"`
+		DowngradeBackoffRetries *int    `json:"downgrade_backoff_retries"`
 		PrefixCacheEnabled      *bool              `json:"prefix_cache_enabled"`
 		NativeYoutubeEnabled    *bool              `json:"native_youtube_enabled"`
 		OutboundProxy           *string            `json:"outbound_proxy"`
@@ -528,6 +529,9 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.QueueMaxPending != nil {
 			cfg.QueueMaxPending = *patch.QueueMaxPending
+		}
+		if patch.PostTextIdleGraceMs != nil {
+			cfg.PostTextIdleGraceMs = *patch.PostTextIdleGraceMs
 		}
 		if patch.DowngradeBackoffRetries != nil {
 			cfg.DowngradeBackoffRetries = *patch.DowngradeBackoffRetries
@@ -661,7 +665,7 @@ func (s *Server) handleAdminUpdateStatus(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"current_version": "v" + Version, "latest_version": "v" + Version, "has_update": false, "enabled": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.Updater.CachedStatus())
+	writeJSON(w, http.StatusOK, s.Updater.StatusOrRefresh(r.Context()))
 }
 
 func (s *Server) handleAdminUpdateCheck(w http.ResponseWriter, r *http.Request) {

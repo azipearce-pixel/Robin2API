@@ -9,9 +9,9 @@ import (
 var xmlToolCallRE = regexp.MustCompile(`(?is)<tool_call>\s*([\s\S]*?)\s*</tool_call>`)
 
 // ExtractFallbackToolCalls 在主切分器未提取到 ```tool_call 时尝试从常见兼容格式中兜底恢复工具调用：
-//  1. 所有工具启用模式下：识别显式 <tool_call>...</tool_call> 标签；
-//  2. 在强制工具调用模式（required / function）下：扫描 ```json / 普通代码块以及顶层平衡 JSON，
-//     支持单对象、调用数组，以及唯一目标工具的直接参数对象，均须通过 Schema 校验。
+// 1. 所有工具启用模式下：识别显式 <tool_call>...</tool_call> 标签；
+// 2. 在强制工具调用模式（required / function）下：扫描 ```json / 普通代码块以及顶层平衡 JSON，
+//    支持单对象、调用数组，以及唯一目标工具的直接参数对象，均须通过 Schema 校验。
 func ExtractFallbackToolCalls(text string, policy *Policy, idGen func() string) ([]ParsedToolCall, string) {
 	if policy == nil || !policy.Enabled || strings.TrimSpace(text) == "" {
 		return nil, text
