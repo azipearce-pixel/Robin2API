@@ -191,7 +191,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.4');
+      const verTag = 'v' + (status.version || '1.2.3');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -201,10 +201,7 @@
         showAuth(Boolean(status.needs_setup));
       }
     } catch {
-      // This Render fork has no administrator login; a transient status request
-      // failure must not send users to the obsolete password screen.
-      enterConsole();
-      showToast('暂时无法读取服务状态，控制台已打开；请检查服务是否正在启动。');
+      showAuth(false);
     }
   }
 
@@ -232,8 +229,7 @@
     $('appView').hidden = false;
     $('appView').style.display = 'flex';
     $('tabBar').hidden = false;
-    $('btnLogout').hidden = true; // Render fork: no administrator-password session
-    if ($('btnMobileLogout')) $('btnMobileLogout').hidden = true;
+    $('btnLogout').hidden = false;
     if ($('mobileBottomNav')) $('mobileBottomNav').hidden = false;
     const hashTab = (window.location.hash || '').replace(/^#/, '');
     switchTab(VALID_TABS.has(hashTab) ? hashTab : 'overview');
@@ -932,29 +928,8 @@
     $('btnToggleEnable').textContent = selected.enabled ? '停用此账号' : '启用此账号';
   }
 
-  function renderCatalogStatus(st) {
-    const el = $('catalogSyncMeta');
-    if (!el) return;
-    if (!st) {
-      el.textContent = '目录来源：内置默认';
-      return;
-    }
-    const sourceMap = {
-      remote: '远程已同步',
-      cache: '本地缓存',
-      builtin: '内置默认',
-    };
-    const parts = [`目录来源：${sourceMap[st.source] || '内置默认'}`];
-    if (st.model_count) parts.push(`共 ${st.model_count} 个模型`);
-    if (st.last_sync_at) parts.push(`同步时间 ${st.last_sync_at}`);
-    else if (st.updated_at) parts.push(`目录日期 ${st.updated_at}`);
-    if (st.last_error) parts.push(`最近失败：${st.last_error}`);
-    el.textContent = parts.join(' · ');
-  }
-
   // Strictly dynamic account-driven Models Tab (zero static models when no enabled accounts)
   function renderModels(models, settings) {
-    renderCatalogStatus(overview?.catalog_status);
     const grid = $('modelGrid');
     const hasModels = Array.isArray(models) && models.length > 0;
     $('emptyModels').hidden = hasModels;
@@ -978,7 +953,7 @@
       let effortHtml = '';
       if (!m.alias_of) {
         if (m.reasoning) {
-          const curVal = m.configured_reasoning_effort || modelEfforts[m.id] || '';
+          const curVal = modelEfforts[m.id] || '';
           const opts = effortOptions.map((o) => `<option value="${o.value}"${curVal === o.value ? ' selected' : ''}>${o.label}</option>`).join('');
           effortHtml = `
             <div class="model-effort-row">
@@ -1009,7 +984,6 @@
           <span class="pill tier-dark">${Math.round((m.context_window || 128000) / 1000)}K 上下文</span>
           <span class="pill tier-pro">可用账号：${m.eligible_accounts}</span>
           ${m.reasoning ? '<span class="pill">支持思考</span>' : '<span class="pill">智能路由</span>'}
-          ${Array.isArray(m.aliases) && m.aliases.length > 0 ? `<span class="pill">兼容：${escapeHtml(m.aliases.join(', '))}</span>` : ''}
           ${m.alias_of ? `<span class="pill tier-badge">别名 → ${escapeHtml(m.alias_of)}</span>` : ''}
           ${m.disabled ? '<span class="pill tier-badge">已禁用</span>' : ''}
         </div>
@@ -1062,22 +1036,16 @@
       };
     });
 
-    // Sync alias target selector & quick-test model selector with currently eligible canonical models
-    const baseModels = models.filter((m) => !m.alias_of);
+    // Sync alias target selector with currently eligible canonical models
     const aliasSelect = $('aliasToSelect');
-    if (aliasSelect && baseModels.length > 0) {
+    if (aliasSelect) {
       const prevVal = aliasSelect.value;
-      aliasSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">→ ${escapeHtml(m.id)}</option>`).join('');
-      if (baseModels.some((m) => m.id === prevVal)) {
-        aliasSelect.value = prevVal;
-      }
-    }
-    const testSelect = $('testModelSelect');
-    if (testSelect && baseModels.length > 0) {
-      const prevTest = testSelect.value;
-      testSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}（${escapeHtml(m.name || m.id)}）</option>`).join('');
-      if (baseModels.some((m) => m.id === prevTest)) {
-        testSelect.value = prevTest;
+      const baseModels = models.filter((m) => !m.alias_of);
+      if (baseModels.length > 0) {
+        aliasSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">→ ${escapeHtml(m.id)}</option>`).join('');
+        if (baseModels.some((m) => m.id === prevVal)) {
+          aliasSelect.value = prevVal;
+        }
       }
     }
 
@@ -1112,27 +1080,6 @@
   }
 
   $('btnModelsGoAccounts').onclick = () => switchTab('accounts');
-  const syncModelsBtn = $('btnSyncModels');
-  if (syncModelsBtn) {
-    syncModelsBtn.onclick = async () => {
-      syncModelsBtn.disabled = true;
-      showToast('正在从远程拉取最新 models.json...');
-      try {
-        const res = await api('/api/admin/models/sync', { method: 'POST' });
-        if (res.catalog_status) renderCatalogStatus(res.catalog_status);
-        if (res.ok) {
-          showToast(`模型目录已同步（共 ${res.catalog_status?.model_count || (res.models || []).length} 个模型）`);
-        } else {
-          showToast('远程同步失败，已保留当前目录: ' + (res.error || '网络异常'));
-        }
-        await refreshOverview();
-      } catch (err) {
-        showToast('同步模型失败: ' + err.message);
-      } finally {
-        syncModelsBtn.disabled = false;
-      }
-    };
-  }
   $('btnRefreshModels').onclick = async () => {
     showToast('正在刷新活跃模型目录...');
     try {
@@ -1177,27 +1124,23 @@
           <span class="pill ${k.revoked ? 'tier-badge' : 'tier-pro'}">${k.revoked ? '已停用' : '已启用'}</span>
         </div>
         <div class="key-prefix">${escapeHtml(k.prefix)}</div>
-        <div class="key-meta">创建: ${escapeHtml(k.created_at || createdFmt)}</div>
+        <div class="key-meta">创建: ${escapeHtml(createdFmt)}</div>
         <div class="key-meta">最近使用: ${escapeHtml(lastUsedFmt)}</div>
-        ${k.managed_externally
-          ? '<div class="key-meta">由 Render 环境变量 / Secret File 管理；密钥明文不会回传到控制台。</div>'
-          : `<div class="key-actions">
-              <button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">复制密钥</button>
-              <button class="btn-mini-outline" data-rename="${escapeHtml(k.id)}" type="button">改备注</button>
-              <button class="btn-mini-outline" data-toggle="${escapeHtml(k.id)}" type="button">${k.revoked ? '重新启用' : '停用'}</button>
-              <button class="btn-mini-badge" data-del="${escapeHtml(k.id)}" type="button">删除</button>
-            </div>`}
+        <div class="key-actions">
+          <button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">复制密钥</button>
+          <button class="btn-mini-outline" data-rename="${escapeHtml(k.id)}" type="button">改备注</button>
+          <button class="btn-mini-outline" data-toggle="${escapeHtml(k.id)}" type="button">${k.revoked ? '重新启用' : '停用'}</button>
+          <button class="btn-mini-badge" data-del="${escapeHtml(k.id)}" type="button">删除</button>
+        </div>
       `;
-      const copyBtn = el.querySelector('[data-copy-key]');
-      if (copyBtn) copyBtn.onclick = () => {
+      el.querySelector('[data-copy-key]').onclick = () => {
         if (k.secret) {
           copyText(k.secret, '已复制密钥');
         } else {
           showToast('该旧密钥签发时未保存明文，请重新签发一把新密钥');
         }
       };
-      const renameBtn = el.querySelector('[data-rename]');
-      if (renameBtn) renameBtn.onclick = async () => {
+      el.querySelector('[data-rename]').onclick = async () => {
         const nextName = prompt('输入新的密钥备注名：', k.name);
         if (!nextName || nextName.trim() === k.name) return;
         try {
@@ -1209,8 +1152,7 @@
           await refreshOverview();
         } catch (err) { showToast('更新失败: ' + err.message); }
       };
-      const toggleBtn = el.querySelector('[data-toggle]');
-      if (toggleBtn) toggleBtn.onclick = async () => {
+      el.querySelector('[data-toggle]').onclick = async () => {
         try {
           await api('/api/console/keys/' + encodeURIComponent(k.id), {
             method: 'PATCH',
@@ -1220,8 +1162,7 @@
           await refreshOverview();
         } catch (err) { showToast('操作失败: ' + err.message); }
       };
-      const deleteBtn = el.querySelector('[data-del]');
-      if (deleteBtn) deleteBtn.onclick = async () => {
+      el.querySelector('[data-del]').onclick = async () => {
         if (!confirm(`确认永久删除密钥 "${k.name}"？`)) return;
         try {
           await api('/api/console/keys/' + encodeURIComponent(k.id), { method: 'DELETE' });
@@ -1236,10 +1177,10 @@
   function renderSettings(s) {
     $('setPrefixCache').checked = Boolean(s.prefix_cache_enabled);
     $('setMaxConc').value = s.max_concurrent ?? 12;
-    $('setQueueWait').value = Math.round((s.queue_wait_ms ?? 0) / 1000);
+    $('setQueueWait').value = s.queue_wait_ms ?? 0;
     $('setQueuePending').value = s.queue_max_pending ?? 16;
     $('setBackoff').value = s.downgrade_backoff_retries ?? 0;
-    $('setPostTextIdleGrace').value = Math.round((s.post_text_idle_grace_ms ?? 30000) / 1000);
+    $('setPostTextIdleGrace').value = s.post_text_idle_grace_ms ?? 30000;
     $('setMaxImages').value = s.max_request_images ?? 24;
     $('setLogLevel').value = s.log_level || 'info';
     $('setProxy').value = s.outbound_proxy || '';
@@ -1438,7 +1379,7 @@
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.4'}）`;
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.3'}）`;
       }
     }
     if (openBtn) {
@@ -1450,8 +1391,6 @@
         metaEl.textContent = '已禁用在线更新检查';
       } else if (hasUpd) {
         metaEl.textContent = `发现新版本 ${st.latest_version}`;
-      } else if (st.last_error) {
-        metaEl.textContent = `检查失败：${st.last_error}`;
       } else if (st.checked_at) {
         metaEl.textContent = `已是最新版本（上次检查：${formatLocalTime(st.checked_at)}）`;
       } else {
@@ -1472,8 +1411,8 @@
     const data = st || latestUpdateStatus;
     if (!data) return;
     $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.4';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.4';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.3';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.3';
     const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
@@ -1515,8 +1454,6 @@
           showToast('检查过于频繁，请 30 秒后再试');
         } else if (!st.enabled) {
           showToast('更新检查已通过环境变量关闭');
-        } else if (st.last_error || !st.checked_at) {
-          showToast(`检查更新失败：${st.last_error || '无法连接 GitHub'}`);
         } else {
           showToast(`当前 ${st.current_version} 已是最新版本`);
         }
@@ -1536,10 +1473,10 @@
         body: JSON.stringify({
           prefix_cache_enabled: $('setPrefixCache').checked,
           max_concurrent: Number($('setMaxConc').value),
-          queue_wait_ms: Math.round(Number($('setQueueWait').value) * 1000),
+          queue_wait_ms: Number($('setQueueWait').value),
           queue_max_pending: Number($('setQueuePending').value),
           downgrade_backoff_retries: Number($('setBackoff').value),
-          post_text_idle_grace_ms: Math.round(Number($('setPostTextIdleGrace').value) * 1000),
+          post_text_idle_grace_ms: Number($('setPostTextIdleGrace').value),
           max_request_images: Number($('setMaxImages').value),
           log_level: $('setLogLevel').value,
           outbound_proxy: $('setProxy').value,
@@ -1571,6 +1508,23 @@
     }
   };
 
+  $('changePwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const cur = $('curPwInput').value;
+    const np = $('newPwInput').value;
+    const cf = $('confirmPwInput').value;
+    if (np !== cf) { showToast('两次输入的新密码不一致'); return; }
+    try {
+      await api('/api/console/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: cur, new_password: np }),
+      });
+      $('curPwInput').value = '';
+      $('newPwInput').value = '';
+      $('confirmPwInput').value = '';
+      showToast('管理员密码已更新');
+    } catch (err) { showToast('修改失败: ' + err.message); }
+  };
 
   // 手动粘贴回调完成 Google 账号授权
   async function startOAuthFlow(targetAccountId = '') {

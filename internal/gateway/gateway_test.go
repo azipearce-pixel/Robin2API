@@ -38,8 +38,6 @@ func buildTestRobinFrame(convID, text string) []byte {
 
 func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	t.Setenv("ROBIN_OAUTH_CLIENT_ID", "test-gw-client.apps.googleusercontent.com")
-	t.Setenv("ROBIN_API_KEY", "test-render-api-key-0123456789")
-	t.Setenv("ROBIN_OAUTH_STATE_SECRET", "")
 	t.Setenv("ROBIN_UPDATE_REPO", "")
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -78,7 +76,7 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	}))
 	defer mockUpstream.Close()
 
-	// Legacy store setup flag remains internal; Render dashboard bypasses admin password setup.
+	// Test first-run password setup (empty env password => needs_setup=true)
 	st, err := store.Open(t.TempDir(), "")
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -100,22 +98,6 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Render-configured API key authenticates the OpenAI-compatible endpoint directly.
-	goodReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
-	goodReq.Header.Set("Authorization", "Bearer test-render-api-key-0123456789")
-	goodResp, err := http.DefaultClient.Do(goodReq)
-	if err != nil || goodResp.StatusCode != http.StatusOK {
-		t.Fatalf("configured Render API key should authenticate: err=%v status=%v", err, goodResp)
-	}
-	goodResp.Body.Close()
-	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
-	badReq.Header.Set("Authorization", "Bearer wrong-render-api-key-0123456789")
-	badResp, err := http.DefaultClient.Do(badReq)
-	if err != nil || badResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("wrong Render API key should be rejected: err=%v status=%v", err, badResp)
-	}
-	badResp.Body.Close()
-
 	// 1. Embedded Web UI homepage and static assets must return 200
 	for _, path := range []string{"/", "/style.css", "/app.js", "/healthz"} {
 		resp, err := http.Get(ts.URL + path)
@@ -125,17 +107,28 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// 2. 管理台免管理员密码访问；管理接口不要求登录 cookie 或 CSRF token。
+	// 2. Auth status reports needs_setup=true; initialize password via /api/console/auth/setup
 	statusResp, _ := http.Get(ts.URL + "/api/console/auth/status")
 	var stBody struct {
-		Authenticated bool `json:"authenticated"`
-		NeedsSetup    bool `json:"needs_setup"`
+		NeedsSetup bool `json:"needs_setup"`
 	}
 	_ = json.NewDecoder(statusResp.Body).Decode(&stBody)
 	statusResp.Body.Close()
-	if !stBody.Authenticated || stBody.NeedsSetup {
-		t.Fatalf("expected public console auth status, got %+v", stBody)
+	if !stBody.NeedsSetup {
+		t.Fatal("expected /api/console/auth/status needs_setup=true")
 	}
+
+	setupPayload, _ := json.Marshal(map[string]string{"password": "lunar-admin-pass"})
+	setupResp, err := http.Post(ts.URL+"/api/console/auth/setup", "application/json", bytes.NewReader(setupPayload))
+	if err != nil || setupResp.StatusCode != http.StatusOK {
+		t.Fatalf("first-run setup failed: err=%v resp=%v", err, setupResp)
+	}
+	var setupData struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(setupResp.Body).Decode(&setupData)
+	setupResp.Body.Close()
+	cookies := setupResp.Cookies()
 
 	adminDo := func(method, path string, body any) *http.Response {
 		var r io.Reader
@@ -144,7 +137,11 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 			r = bytes.NewReader(b)
 		}
 		req, _ := http.NewRequest(method, ts.URL+path, r)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", setupData.CSRFToken)
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("admin %s %s failed: %v", method, path, err)
@@ -399,10 +396,10 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 		t.Fatalf("expected live request counters >= 5, got today=%d total=%d", ovFinal.TodayRequests, ovFinal.TotalRequests)
 	}
 
-	// 10. Render 定制版控制台免管理员密码；更新检查接口无需会话即可访问。
+	// 10. 验证 /api/admin/update 与 /api/admin/update/check 需要管理员鉴权并返回有效 JSON
 	unauthUpd, err := http.Get(ts.URL + "/api/admin/update")
-	if err != nil || unauthUpd.StatusCode != http.StatusOK {
-		t.Fatalf("expected public /api/admin/update to return 200, got err=%v resp=%v", err, unauthUpd)
+	if err != nil || unauthUpd.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/admin/update, got err=%v resp=%v", err, unauthUpd)
 	}
 	unauthUpd.Body.Close()
 
@@ -420,10 +417,10 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 		t.Fatalf("expected current_version=v%s, got %+v", Version, updBody)
 	}
 
-	// 11. 用量统计与清空接口同样无需管理员会话。
+	// 11. 验证 /api/admin/usage 统计与清空接口（需要管理员鉴权）
 	unauthUsage, err := http.Get(ts.URL + "/api/admin/usage?days=7")
-	if err != nil || unauthUsage.StatusCode != http.StatusOK {
-		t.Fatalf("expected public /api/admin/usage to return 200, got err=%v resp=%v", err, unauthUsage)
+	if err != nil || unauthUsage.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/admin/usage, got err=%v resp=%v", err, unauthUsage)
 	}
 	unauthUsage.Body.Close()
 
@@ -624,7 +621,7 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		})
 		got := listModels()
 		if len(got) != 3 || got["gemini-neon"].UpstreamEffort != "" || got["gemini-carbon"].UpstreamEffort != "" {
-			t.Fatalf("tier=%s expected only 3 models (auto/flash-lite/helium), got %+v", tierCase.tier, got)
+			t.Fatalf("tier=%s expected only 3 models (auto/flash-lite/hydrogen), got %+v", tierCase.tier, got)
 		}
 		if _, ok := got["gemini-auto"]; !ok {
 			t.Fatalf("tier=%s missing gemini-auto", tierCase.tier)
@@ -632,8 +629,8 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		if _, ok := got["gemini-flash-lite"]; !ok {
 			t.Fatalf("tier=%s missing gemini-flash-lite", tierCase.tier)
 		}
-		if _, ok := got["gemini-helium"]; !ok {
-			t.Fatalf("tier=%s missing gemini-helium", tierCase.tier)
+		if _, ok := got["gemini-hydrogen"]; !ok {
+			t.Fatalf("tier=%s missing gemini-hydrogen", tierCase.tier)
 		}
 
 		hitsBefore := upstreamHits
@@ -688,8 +685,8 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 	if ultraModels["gemini-neon"].DefaultEffort != "low" || ultraModels["gemini-neon"].UpstreamEffort != "high" {
 		t.Fatalf("unexpected gemini-neon efforts: %+v", ultraModels["gemini-neon"])
 	}
-	if ultraModels["gemini-helium"].DefaultEffort != "none" || ultraModels["gemini-carbon"].DefaultEffort != "high" {
-		t.Fatalf("unexpected model efforts: helium=%+v carbon=%+v", ultraModels["gemini-helium"], ultraModels["gemini-carbon"])
+	if ultraModels["gemini-hydrogen"].DefaultEffort != "none" || ultraModels["gemini-carbon"].DefaultEffort != "high" {
+		t.Fatalf("unexpected model efforts: hydrogen=%+v carbon=%+v", ultraModels["gemini-hydrogen"], ultraModels["gemini-carbon"])
 	}
 	if ultraModels["fast-carbon"].DefaultEffort != "low" {
 		t.Fatalf("expected alias fast-carbon default effort=low, got %+v", ultraModels["fast-carbon"])

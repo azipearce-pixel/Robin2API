@@ -3,14 +3,10 @@ package updater
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,18 +20,11 @@ const (
 	DefaultRepo = "VVVVVVVILK/Robin2API"
 	// DefaultAPIBase 为 GitHub REST API 基址。
 	DefaultAPIBase = "https://api.github.com"
-	// DefaultWebBase 为 GitHub 网页基址（用于免 API 限流的 302 跳转兜底通道）。
-	DefaultWebBase = "https://github.com"
 
 	DefaultCacheTTL       = 6 * time.Hour
 	DefaultManualThrottle = 30 * time.Second
-	DefaultRequestTimeout = 15 * time.Second
-	DefaultSyncWait       = 2 * time.Second
-)
-
-var (
-	semVerExtractRE = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
-	prefixedTagRE   = regexp.MustCompile(`(?i)(?:^|[-_/])v(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)$`)
+	DefaultRequestTimeout = 6 * time.Second
+	DefaultSyncWait       = 1800 * time.Millisecond
 )
 
 // Status 描述一次 GitHub Release 更新检查的对外结果。
@@ -52,8 +41,6 @@ type Status struct {
 	RepoURL        string    `json:"repo_url,omitempty"`
 	Enabled        bool      `json:"enabled"`
 	Throttled      bool      `json:"throttled,omitempty"`
-	LastError      string    `json:"last_error,omitempty"`
-	Source         string    `json:"source,omitempty"`
 }
 
 type githubReleasePayload struct {
@@ -66,12 +53,11 @@ type githubReleasePayload struct {
 	Prerelease  bool   `json:"prerelease"`
 }
 
-// Checker 负责静默检查 GitHub 正式公开发布的 Release 并提供内存缓存、302 跳转兜底与手动节流。
+// Checker 负责静默检查 GitHub 正式公开发布的 Release 并提供内存缓存与手动节流。
 type Checker struct {
 	currentVersion string
 	repo           string
 	apiBase        string
-	webBase        string
 	client         *http.Client
 	logger         *logging.Logger
 	cacheTTL       time.Duration
@@ -113,7 +99,6 @@ func NewChecker(currentVersion, repo string, httpClient *http.Client, logger *lo
 		currentVersion: cur,
 		repo:           cleanedRepo,
 		apiBase:        DefaultAPIBase,
-		webBase:        DefaultWebBase,
 		client:         cli,
 		logger:         logger,
 		cacheTTL:       DefaultCacheTTL,
@@ -149,11 +134,11 @@ func (c *Checker) StartBackgroundCheck(ctx context.Context, delay time.Duration)
 	}
 	go func() {
 		runOnce := func() {
-			checkCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout*2+2*time.Second)
+			checkCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout+2*time.Second)
 			defer cancel()
 			st := c.Check(checkCtx, false)
 			if st.HasUpdate && c.logger != nil {
-				c.logger.Info("Update", "发现新版本 %s（当前 %s，来源 %s），前往下载：%s", st.LatestVersion, st.CurrentVersion, st.Source, st.ReleaseURL)
+				c.logger.Info("Update", "发现新版本 %s（当前 %s），前往下载：%s", st.LatestVersion, st.CurrentVersion, st.ReleaseURL)
 			}
 		}
 
@@ -232,11 +217,11 @@ func (c *Checker) StatusOrRefresh(ctx context.Context) Status {
 				c.mu.Unlock()
 				close(done)
 			}()
-			bgCtx, cancel := context.WithTimeout(context.Background(), DefaultRequestTimeout*2+time.Second)
+			bgCtx, cancel := context.WithTimeout(context.Background(), DefaultRequestTimeout+time.Second)
 			defer cancel()
 			st := c.Check(bgCtx, false)
 			if st.HasUpdate && c.logger != nil {
-				c.logger.Info("Update", "自动检查更新：发现新版本 %s（当前 %s，来源 %s），前往下载：%s", st.LatestVersion, st.CurrentVersion, st.Source, st.ReleaseURL)
+				c.logger.Info("Update", "自动检查更新：发现新版本 %s（当前 %s），前往下载：%s", st.LatestVersion, st.CurrentVersion, st.ReleaseURL)
 			}
 		}(waitCh)
 	}
@@ -257,7 +242,7 @@ func (c *Checker) StatusOrRefresh(ctx context.Context) Status {
 }
 
 // Check 执行更新检查；force=false 时复用 6 小时缓存，force=true 时执行强制刷新并应用 30 秒节流。
-// 主通道（GitHub API）失败时自动降级到免限流的网页 302 跳转通道；双通道均失败时将真实错误写入 LastError 并记录 Warn 日志。
+// 任意网络错误、超时、404 或 403 限流均静默降级，不向调用方抛出报错。
 func (c *Checker) Check(ctx context.Context, force bool) Status {
 	if c == nil {
 		return Status{}
@@ -282,119 +267,74 @@ func (c *Checker) Check(ctx context.Context, force bool) Status {
 		c.mu.Unlock()
 		return st
 	}
+	if force {
+		c.lastManualAt = now
+	}
 	apiBase := c.apiBase
-	webBase := c.webBase
 	repo := c.repo
 	curVer := c.currentVersion
 	cli := c.client
 	c.mu.Unlock()
 
-	fetched, errMsg := c.fetchLatestWithFallback(ctx, cli, apiBase, webBase, repo, curVer, now)
+	fetched, ok := c.fetchLatest(ctx, cli, apiBase, repo, curVer, now)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if errMsg == "" {
-		if force {
-			c.lastManualAt = now
-		}
+	if ok {
 		c.cached = fetched
 		c.hasCache = true
 		c.lastChecked = now
 		return fetched
 	}
-
-	// 双通道均失败：写入真实错误并记录告警；若此前无成功缓存则保持 CheckedAt 为零值，禁止伪装成已是最新版本。
-	if c.logger != nil {
-		c.logger.Warn("Update", "检查更新失败：%s", errMsg)
-	}
-	if c.hasCache {
-		st := c.cached
-		st.LastError = errMsg
-		st.Throttled = false
-		c.cached = st
-		return st
-	}
-	st := c.baseStatus()
-	st.LastError = errMsg
-	st.CheckedAt = time.Time{}
-	c.cached = st
+	// 网络不可达、超时或限流时保留最近一次缓存结果并优雅降级
+	st := c.cached
+	st.Throttled = false
 	return st
 }
 
-func (c *Checker) fetchLatestWithFallback(ctx context.Context, cli *http.Client, apiBase, webBase, repo, curVer string, now time.Time) (Status, string) {
-	st, apiErr := c.fetchLatestFromAPI(ctx, cli, apiBase, repo, curVer, now)
-	if apiErr == "" {
-		return st, ""
-	}
-	if c.logger != nil {
-		c.logger.Warn("Update", "GitHub API 更新检查失败（%s），自动降级至网页 302 跳转通道", apiErr)
-	}
-
-	// 降级到免 GitHub API 匿名限流的 releases/latest 302 跳转通道（仅当上游 context 未结束时尝试）。
-	if ctx.Err() != nil {
-		return Status{}, apiErr
-	}
-	st2, webErr := c.fetchLatestFromRedirect(ctx, cli, webBase, repo, curVer, now)
-	if webErr == "" {
-		return st2, ""
-	}
-	if webErr == apiErr {
-		return Status{}, apiErr
-	}
-	return Status{}, fmt.Sprintf("%s；备用通道：%s", apiErr, webErr)
-}
-
-func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiBase, repo, curVer string, now time.Time) (Status, string) {
+func (c *Checker) fetchLatest(ctx context.Context, cli *http.Client, apiBase, repo, curVer string, now time.Time) (Status, bool) {
 	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/latest"
 	reqCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return Status{}, "构造请求失败: " + err.Error()
+		return Status{}, false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
 
-	// 主通道保持正常跟随 301/302 重定向，不修改共享 cli 的 CheckRedirect。
-	apiCli := *cli
-	if apiCli.Timeout > 0 && apiCli.Timeout < DefaultRequestTimeout {
-		apiCli.Timeout = DefaultRequestTimeout
-	}
-
-	resp, err := apiCli.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
-		return Status{}, describeRequestError(err)
+		return Status{}, false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return Status{}, describeHTTPStatus(resp.StatusCode, true)
+		return Status{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
-		return Status{}, "读取响应失败: " + describeRequestError(err)
+		return Status{}, false
 	}
 
 	var rel githubReleasePayload
 	if err := json.Unmarshal(raw, &rel); err != nil {
-		return Status{}, "解析 GitHub API 响应失败"
+		return Status{}, false
 	}
 	// 自动跳过草稿与预发布版
 	if rel.Draft || rel.Prerelease {
 		st := c.baseStatus()
 		st.CheckedAt = now
-		st.Source = "github_api"
-		return st, ""
+		return st, true
 	}
 
 	tag := strings.TrimSpace(rel.TagName)
 	if tag == "" {
 		st := c.baseStatus()
 		st.CheckedAt = now
-		st.Source = "github_api"
-		return st, ""
+		return st, true
 	}
 	latestVer := formatVersionTag(tag)
 	hasUpdate := CompareSemVer(latestVer, curVer) > 0
@@ -420,137 +360,7 @@ func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiB
 		Repo:           repo,
 		RepoURL:        "https://github.com/" + repo,
 		Enabled:        true,
-		Source:         "github_api",
-	}, ""
-}
-
-func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client, webBase, repo, curVer string, now time.Time) (Status, string) {
-	if strings.TrimSpace(webBase) == "" {
-		webBase = DefaultWebBase
-	}
-	endpoint := strings.TrimRight(webBase, "/") + "/" + repo + "/releases/latest"
-	reqCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return Status{}, "构造备用请求失败: " + err.Error()
-	}
-	req.Header.Set("Accept", "text/html,application/xhtml+xml")
-	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
-
-	// 仅对网页跳转兜底请求禁用自动重定向，直接读取 Location 头提取最新 Release Tag。
-	noRedirectCli := *cli
-	if noRedirectCli.Timeout > 0 && noRedirectCli.Timeout < DefaultRequestTimeout {
-		noRedirectCli.Timeout = DefaultRequestTimeout
-	}
-	noRedirectCli.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	resp, err := noRedirectCli.Do(req)
-	if err != nil {
-		return Status{}, describeRequestError(err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return Status{}, describeHTTPStatus(resp.StatusCode, false)
-	}
-	loc := strings.TrimSpace(resp.Header.Get("Location"))
-	tag, ok := extractTagFromRedirectLocation(loc)
-	if !ok {
-		return Status{}, "跳转地址未包含有效 Release 标签"
-	}
-
-	latestVer := formatVersionTag(tag)
-	hasUpdate := CompareSemVer(latestVer, curVer) > 0
-	relURL := fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag)
-	if strings.HasPrefix(loc, "https://github.com/") {
-		relURL = loc
-	}
-
-	return Status{
-		CurrentVersion: curVer,
-		LatestVersion:  latestVer,
-		HasUpdate:      hasUpdate,
-		ReleaseName:    latestVer,
-		ReleaseURL:     relURL,
-		ReleaseNotes:   "",
-		CheckedAt:      now,
-		Repo:           repo,
-		RepoURL:        "https://github.com/" + repo,
-		Enabled:        true,
-		Source:         "github_redirect",
-	}, ""
-}
-
-func extractTagFromRedirectLocation(loc string) (string, bool) {
-	if loc == "" {
-		return "", false
-	}
-	pathPart := loc
-	if u, err := url.Parse(loc); err == nil && u.Path != "" {
-		pathPart = u.Path
-	} else {
-		if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
-			pathPart = pathPart[:idx]
-		}
-	}
-	const marker = "/releases/tag/"
-	idx := strings.Index(pathPart, marker)
-	if idx < 0 {
-		return "", false
-	}
-	tag := strings.Trim(pathPart[idx+len(marker):], "/")
-	if slash := strings.IndexByte(tag, '/'); slash >= 0 {
-		tag = tag[:slash]
-	}
-	if decoded, err := url.PathUnescape(tag); err == nil && strings.TrimSpace(decoded) != "" {
-		tag = decoded
-	}
-	tag = strings.TrimSpace(tag)
-	if tag == "" {
-		return "", false
-	}
-	return tag, true
-}
-
-func describeHTTPStatus(code int, isAPI bool) string {
-	switch code {
-	case http.StatusForbidden:
-		if isAPI {
-			return "GitHub API 限流 (HTTP 403)"
-		}
-		return "访问受限 (HTTP 403)"
-	case http.StatusTooManyRequests:
-		if isAPI {
-			return "GitHub API 限流 (HTTP 429)"
-		}
-		return "请求过于频繁 (HTTP 429)"
-	case http.StatusNotFound:
-		return "HTTP 404"
-	default:
-		return fmt.Sprintf("HTTP %d", code)
-	}
-}
-
-func describeRequestError(err error) string {
-	if err == nil {
-		return ""
-	}
-	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
-		return "请求超时"
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return "请求超时"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "请求已取消"
-	}
-	return "网络异常: " + err.Error()
+	}, true
 }
 
 func formatVersionTag(v string) string {
@@ -558,16 +368,13 @@ func formatVersionTag(v string) string {
 	if s == "" {
 		return "v0.0.0"
 	}
-	if m := prefixedTagRE.FindStringSubmatch(s); len(m) == 2 {
-		return "v" + m[1]
-	}
 	if strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
 		return "v" + strings.TrimSpace(s[1:])
 	}
 	return "v" + s
 }
 
-// CompareSemVer 按标准 SemVer（兼容 v1.2.4 / robin2api-v1.2.4 等前缀，比较 major.minor.patch 数值）比较版本大小：
+// CompareSemVer 按标准 SemVer（去掉前缀 v 后比较 major.minor.patch 数值）比较版本大小：
 // 返回 1 表示 a > b，-1 表示 a < b，0 表示相等。
 func CompareSemVer(a, b string) int {
 	pa := parseSemVer(a)
@@ -584,20 +391,15 @@ func CompareSemVer(a, b string) int {
 }
 
 func parseSemVer(v string) [3]int {
-	var out [3]int
 	s := strings.TrimSpace(v)
-	if s == "" {
-		return out
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
 	}
-	m := semVerExtractRE.FindStringSubmatch(s)
-	if len(m) < 3 {
-		return out
-	}
-	for i := 0; i < 3 && i+1 < len(m); i++ {
-		if m[i+1] == "" {
-			continue
-		}
-		n, err := strconv.Atoi(m[i+1])
+	parts := strings.Split(s, ".")
+	var out [3]int
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, err := strconv.Atoi(strings.TrimSpace(parts[i]))
 		if err == nil && n >= 0 {
 			out[i] = n
 		}

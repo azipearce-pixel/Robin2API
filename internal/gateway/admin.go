@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,7 +72,6 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/admin/update/check", s.requireAdmin(s.handleAdminUpdateCheck))
 	mux.HandleFunc("/api/admin/usage", s.requireAdmin(s.handleAdminUsage))
 	mux.HandleFunc("/api/admin/usage/clear", s.requireAdmin(s.handleAdminUsageClear))
-	mux.HandleFunc("/api/admin/models/sync", s.requireAdmin(s.handleAdminModelsSync))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -107,40 +107,139 @@ func (s *Server) issueSession(w http.ResponseWriter) *adminSession {
 	return sess
 }
 
-// requireAdmin remains as a route wrapper for upstream compatibility. The Render
-// fork intentionally disables the administrator-password gate; the dashboard and
-// management routes are public, so this service must not be shared publicly.
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return next
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := s.getSession(r)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]any{"code": "ROBIN_CONSOLE_AUTH_REQUIRED", "message": "please sign in to the admin console"},
+			})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			csrf := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+			if len(csrf) != len(sess.CSRFToken) || subtle.ConstantTimeCompare([]byte(csrf), []byte(sess.CSRFToken)) != 1 {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": map[string]any{"code": "ROBIN_CSRF_MISMATCH", "message": "CSRF verification failed"},
+				})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) handleAdminAuthStatus(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.getSession(r)
+	resp := map[string]any{
+		"authenticated": ok,
+		"needs_setup":   s.Engine.Store.NeedsSetup(),
+		"version":       Version,
+	}
+	if ok {
+		resp["csrf_token"] = sess.CSRFToken
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAdminSetup handles first-run Web Admin Console password initialization.
+func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if !s.Engine.Store.NeedsSetup() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_CONSOLE_ALREADY_INIT", "message": "管理员密码已初始化，请直接登录"}})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
+		return
+	}
+	if err := s.Engine.Store.SetupAdminPassword(body.Password); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_SECRET_MISMATCH", "message": "密码长度至少需要 6 位"}})
+		return
+	}
+	sess := s.issueSession(w)
+	s.logInfo("Admin", "首次启动管理员密码已通过 Web 控制台初始化")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"needs_setup":   false,
-		"auth_disabled": true,
-		"version":       Version,
+		"csrf_token":    sess.CSRFToken,
 	})
 }
 
-// Legacy password endpoints are retained for compatibility with old Web UI builds.
-// This Render fork has no administrator-password gate; these endpoints never set or
-// verify an administrator password.
-func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_disabled": true})
-}
-
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_disabled": true})
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Engine.Store.NeedsSetup() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_INIT_REQUIRED", "message": "请先设置初始管理员密码"}})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
+		return
+	}
+	if !s.Engine.Store.VerifyAdminPassword(body.Password) {
+		s.logWarn("Admin", "管理台登录失败：密码错误 (remote=%s)", r.RemoteAddr)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": "ROBIN_SECRET_MISMATCH", "message": "管理员密码错误"}})
+		return
+	}
+	sess := s.issueSession(w)
+	s.logInfo("Admin", "管理员登录控制台成功")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"csrf_token":    sess.CSRFToken,
+	})
 }
 
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true, MaxAge: -1})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_disabled": true})
+	if cookie, err := r.Cookie(adminCookieName); err == nil && cookie.Value != "" {
+		s.sessionMu.Lock()
+		delete(s.sessions, cookie.Value)
+		s.sessionMu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusGone, map[string]any{"error": map[string]any{"code": "ROBIN_ADMIN_PASSWORD_DISABLED", "message": "此 Render 版本已取消管理员密码"}})
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
+		return
+	}
+	if !s.Engine.Store.VerifyAdminPassword(body.CurrentPassword) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": "ROBIN_SECRET_MISMATCH", "message": "当前密码不正确"}})
+		return
+	}
+	if err := s.Engine.Store.ChangeAdminPassword(body.NewPassword); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_NEW_SECRET_INVALID", "message": err.Error()}})
+		return
+	}
+	s.logInfo("Admin", "管理员登录密码已更新")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -179,12 +278,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"total_requests":   totalReqs,
 		"settings":         cfg,
 		"accounts":         pubAccs,
-		"api_keys":         s.listConsoleAPIKeys(),
+		"api_keys":         s.Engine.Store.ListAPIKeys(),
 		"queue":            s.Engine.Queue.Snapshot(),
 		"prefix_cache":     s.Engine.PrefixCache.Snapshot(cfg.PrefixCacheEnabled),
 		"runtime":          s.Engine.Pool.RuntimeSnapshot(),
 		"models":           models,
-		"catalog_status":   s.catalogStatus(),
 		"active_model_cnt": activeModels,
 		"quota_history":    quotaEvents,
 		"abnormal_count":   abnormalCount,
@@ -213,47 +311,9 @@ func (s *Server) handleAdminModelsRefresh(w http.ResponseWriter, r *http.Request
 	models := s.computeActiveModels(true)
 	s.logInfo("Models", "已刷新模型目录: 探测 %d 个账号，当前可用模型 %d 个", refreshed, len(models))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"refreshed":      refreshed,
-		"models":         models,
-		"catalog_status": s.catalogStatus(),
-	})
-}
-
-func (s *Server) catalogStatus() engine.CatalogStatus {
-	if s.Engine != nil && s.Engine.Catalog != nil {
-		return s.Engine.Catalog.Status()
-	}
-	return engine.CatalogStatus{Source: "builtin", ModelCount: len(engine.ModelCatalog)}
-}
-
-// handleAdminModelsSync 立即从远程 GitHub models.json 拉取并热更新活动模型目录。
-func (s *Server) handleAdminModelsSync(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
-		return
-	}
-	if s.Engine == nil || s.Engine.Catalog == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": "ROBIN_CATALOG_UNAVAILABLE", "message": "模型目录同步器未初始化"}})
-		return
-	}
-	st, err := s.Engine.Catalog.SyncNow(r.Context())
-	models := s.computeActiveModels(true)
-	if err != nil {
-		s.logWarn("Models", "远程同步 models.json 失败（保留当前目录 source=%s）: %v", st.Source, err)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":             false,
-			"error":          err.Error(),
-			"catalog_status": st,
-			"models":         models,
-		})
-		return
-	}
-	s.logInfo("Models", "远程同步 models.json 成功: 共 %d 个模型，当前可用 %d 个", st.ModelCount, len(models))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"catalog_status": st,
-		"models":         models,
+		"ok":        true,
+		"refreshed": refreshed,
+		"models":    models,
 	})
 }
 
@@ -292,7 +352,7 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 				v = strings.TrimSpace(v)
 				if k != "" && v != "" && len(k) <= 64 {
 					targetBase, targetEffort := engine.SplitModelEffortSuffix(v)
-					if spec, ok := s.Engine.CanonicalModel(targetBase); ok {
+					if spec, ok := engine.CanonicalModel(targetBase); ok {
 						if !spec.Reasoning && targetEffort != "" {
 							continue
 						}
@@ -309,7 +369,7 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 		if body.ModelEfforts != nil {
 			clean := make(map[string]string, len(*body.ModelEfforts))
 			for k, v := range *body.ModelEfforts {
-				spec, ok := s.Engine.CanonicalModel(k)
+				spec, ok := engine.CanonicalModel(k)
 				if !ok || !spec.Reasoning {
 					continue
 				}
@@ -437,13 +497,13 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var patch struct {
-		LogLevel                *string            `json:"log_level"`
-		MaxConcurrent           *int               `json:"max_concurrent"`
-		MaxRequestImages        *int               `json:"max_request_images"`
-		QueueWaitMs             *int               `json:"queue_wait_ms"`
-		QueueMaxPending         *int               `json:"queue_max_pending"`
-		PostTextIdleGraceMs     *int               `json:"post_text_idle_grace_ms"`
-		DowngradeBackoffRetries *int               `json:"downgrade_backoff_retries"`
+		LogLevel                *string `json:"log_level"`
+		MaxConcurrent           *int    `json:"max_concurrent"`
+		MaxRequestImages        *int    `json:"max_request_images"`
+		QueueWaitMs             *int    `json:"queue_wait_ms"`
+		QueueMaxPending         *int    `json:"queue_max_pending"`
+		PostTextIdleGraceMs     *int    `json:"post_text_idle_grace_ms"`
+		DowngradeBackoffRetries *int    `json:"downgrade_backoff_retries"`
 		PrefixCacheEnabled      *bool              `json:"prefix_cache_enabled"`
 		NativeYoutubeEnabled    *bool              `json:"native_youtube_enabled"`
 		OutboundProxy           *string            `json:"outbound_proxy"`
@@ -488,7 +548,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		if patch.ModelEfforts != nil {
 			clean := make(map[string]string, len(*patch.ModelEfforts))
 			for k, v := range *patch.ModelEfforts {
-				spec, ok := s.Engine.CanonicalModel(k)
+				spec, ok := engine.CanonicalModel(k)
 				if !ok || !spec.Reasoning {
 					continue
 				}
@@ -523,24 +583,9 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (s *Server) listConsoleAPIKeys() []store.APIKeyRecord {
-	keys := s.Engine.Store.ListAPIKeys()
-	if s.ConfiguredAPIKey != "" {
-		prefix := s.ConfiguredAPIKey
-		if len(prefix) > 10 {
-			prefix = prefix[:10]
-		}
-		keys = append(keys, store.APIKeyRecord{
-			ID: "render-env", Name: "Render 环境变量 / Secret File 密钥", Prefix: prefix,
-			CreatedAt: "Render 配置", ManagedExternally: true,
-		})
-	}
-	return keys
-}
-
 func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, map[string]any{"api_keys": s.listConsoleAPIKeys()})
+		writeJSON(w, http.StatusOK, map[string]any{"api_keys": s.Engine.Store.ListAPIKeys()})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -566,10 +611,6 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminKeyByID(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/console/keys/")
-	if id == "render-env" {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_KEY_EXTERNALLY_MANAGED", "message": "此密钥由 Render 环境变量或 Secret File 管理，请到 Render 修改"}})
-		return
-	}
 	if id == "" || strings.Contains(id, "/") {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ROUTE_MISSING"}})
 		return
@@ -861,11 +902,16 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 
 	// 纯手动粘贴回调的 PKCE 授权流程，不监听本地端口。
-	flowID := "flow_" + randHex(8)
-	metaRaw, _ := json.Marshal(oauthCallbackMetadata{
-		FlowID: flowID, TargetAccountID: strings.TrimSpace(body.TargetAccountID), AcceptTerms: body.AcceptTerms,
+	stCfg := s.Engine.Store.Settings()
+	flow, err := oauth.StartManualFlow(context.Background(), oauth.Config{
+		ClientID:     stCfg.OAuthClientID,
+		ClientSecret: stCfg.OAuthClientSecret,
+		ForceConsent: body.ForceConsent || body.TargetAccountID != "",
+		Timeout:      15 * time.Minute,
+		TokenURL:     s.Engine.TokenURL,
+		UserInfoURL:  s.UserInfoURL,
+		HTTPClient:   s.Engine.HTTPClient,
 	})
-	flow, err := oauth.StartManualFlow(context.Background(), s.oauthConfig(string(metaRaw), body.ForceConsent || body.TargetAccountID != ""))
 	if err != nil {
 		code := "ROBIN_OAUTH_START_FAIL"
 		var fe *oauth.FlowError
@@ -878,7 +924,7 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mf := &managedOAuthFlow{
-		ID:              flowID,
+		ID:              "flow_" + randHex(8),
 		TargetAccountID: strings.TrimSpace(body.TargetAccountID),
 		AcceptTerms:     body.AcceptTerms,
 		Flow:            flow,
@@ -906,9 +952,6 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		"mode":              "manual",
 		"expires_in_sec":    900,
 	})
-	if strings.TrimSpace(os.Getenv("ROBIN_OAUTH_CALLBACK_URL")) != "" || strings.TrimSpace(os.Getenv("ROBIN_OAUTH_CALLBACK_FILE")) != "" {
-		go s.processConfiguredOAuthCallback(context.Background())
-	}
 }
 
 func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, toks *oauth.TokenSet) (*store.PublicAccountView, string, error) {

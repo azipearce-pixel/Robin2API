@@ -2,8 +2,6 @@ package oauth
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -172,8 +170,6 @@ type Config struct {
 	TokenURL       string       // 测试用令牌端点覆盖
 	UserInfoURL    string       // 测试用身份端点覆盖
 	HTTPClient     *http.Client // 支持代理的 HTTP 客户端
-	StateSecret    string       // 可选：用于加密可跨重启恢复的 OAuth state
-	StateMetadata  string       // 可选：随加密 state 保存的服务端流程元数据
 }
 
 // LoopbackFlow 管理手动粘贴回调模式的 PKCE OAuth 授权会话。
@@ -245,26 +241,18 @@ func StartLoopbackFlow(parentCtx context.Context, cfg Config) (*LoopbackFlow, er
 	if err != nil {
 		return nil, err
 	}
-	redirectURI := fmt.Sprintf("http://%s:%d/oauth/callback", cfg.RedirectHost, cfg.Port)
-	if cfg.NativeLoopback {
-		redirectURI = fmt.Sprintf("http://%s:%d", cfg.RedirectHost, cfg.Port)
-	}
-	expiresAt := time.Now().Add(cfg.Timeout)
 	state, err := randomBase64URL(32)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cfg.StateSecret) != "" {
-		state, err = sealOAuthState(cfg.StateSecret, oauthStatePayload{
-			Verifier: verifier, RedirectURI: redirectURI, ExpiresAt: expiresAt.Unix(), Metadata: cfg.StateMetadata,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	redirectURI := fmt.Sprintf("http://%s:%d/oauth/callback", cfg.RedirectHost, cfg.Port)
+	if cfg.NativeLoopback {
+		redirectURI = fmt.Sprintf("http://%s:%d", cfg.RedirectHost, cfg.Port)
+	}
+
 	q := url.Values{}
 	q.Set("client_id", cfg.ClientID)
 	q.Set("redirect_uri", redirectURI)
@@ -279,7 +267,7 @@ func StartLoopbackFlow(parentCtx context.Context, cfg Config) (*LoopbackFlow, er
 	}
 	authURL := GoogleAuthEndpoint + "?" + q.Encode()
 
-	ctx, cancel := context.WithDeadline(parentCtx, expiresAt)
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
 	flow := &LoopbackFlow{
 		AuthorizationURL: authURL,
 		RedirectURI:      redirectURI,
@@ -290,83 +278,19 @@ func StartLoopbackFlow(parentCtx context.Context, cfg Config) (*LoopbackFlow, er
 		cancel:           cancel,
 		doneCh:           make(chan struct{}),
 	}
+
 	go func() {
 		<-ctx.Done()
 		flow.Close("ROBIN_OAUTH_EXPIRED")
 	}()
+
 	return flow, nil
 }
 
-type oauthStatePayload struct {
-	Verifier    string `json:"v"`
-	RedirectURI string `json:"r"`
-	ExpiresAt   int64  `json:"e"`
-	Metadata    string `json:"m,omitempty"`
-}
-
-// sealOAuthState 使用 AES-GCM 把 PKCE verifier 与流程元数据封装进 state。
-// state 本身仍是不可预测的密文，且只能由持有 StateSecret 的服务端恢复。
-func sealOAuthState(secret string, payload oauthStatePayload) (string, error) {
-	key := sha256.Sum256([]byte("Robin2API/OAuthState/v1/" + secret))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return "", err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	plain, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", err
-	}
-	sealed := aead.Seal(nil, nonce, plain, []byte("robin2api-oauth-state-v1"))
-	blob := append(nonce, sealed...)
-	return "r1_" + base64.RawURLEncoding.EncodeToString(blob), nil
-}
-
-func openOAuthState(secret, state string) (oauthStatePayload, error) {
-	var payload oauthStatePayload
-	if strings.TrimSpace(secret) == "" || !strings.HasPrefix(state, "r1_") {
-		return payload, flowErr("ROBIN_OAUTH_STATE_UNRESTORABLE", "回调 state 不包含可恢复信息，或未配置 ROBIN_API_KEY / ROBIN_OAUTH_STATE_SECRET", http.StatusBadRequest)
-	}
-	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(state, "r1_"))
-	if err != nil {
-		return payload, flowErr("ROBIN_OAUTH_STATE_INVALID", "回调 state 格式无效", http.StatusBadRequest)
-	}
-	key := sha256.Sum256([]byte("Robin2API/OAuthState/v1/" + secret))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return payload, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return payload, err
-	}
-	if len(blob) < aead.NonceSize()+aead.Overhead() {
-		return payload, flowErr("ROBIN_OAUTH_STATE_INVALID", "回调 state 数据不完整", http.StatusBadRequest)
-	}
-	nonce, ciphertext := blob[:aead.NonceSize()], blob[aead.NonceSize():]
-	plain, err := aead.Open(nil, nonce, ciphertext, []byte("robin2api-oauth-state-v1"))
-	if err != nil {
-		return payload, flowErr("ROBIN_OAUTH_STATE_INVALID", "无法解密 OAuth state；请确认 API Key / OAuth state secret 未更换", http.StatusBadRequest)
-	}
-	if err := json.Unmarshal(plain, &payload); err != nil || payload.Verifier == "" || payload.RedirectURI == "" || payload.ExpiresAt == 0 {
-		return oauthStatePayload{}, flowErr("ROBIN_OAUTH_STATE_INVALID", "OAuth state 数据无效", http.StatusBadRequest)
-	}
-	if time.Now().Unix() > payload.ExpiresAt {
-		return oauthStatePayload{}, flowErr("ROBIN_OAUTH_EXPIRED", "Google OAuth 授权回调已过期，请重新生成授权链接", http.StatusRequestTimeout)
-	}
-	return payload, nil
-}
-
-func parseCallbackQuery(rawInput string) (url.Values, error) {
+// CompleteCallbackURL 解析用户粘贴的回调链接或查询串并完成令牌交换。
+func (f *LoopbackFlow) CompleteCallbackURL(rawInput string) (*TokenSet, error) {
 	raw := strings.TrimSpace(rawInput)
-	if raw == "" || len(raw) > 8192 {
+	if raw == "" || len(raw) > 4096 {
 		return nil, flowErr("ROBIN_CALLBACK_INVALID", "回调链接为空或过长", http.StatusBadRequest)
 	}
 	var parsed *url.URL
@@ -383,58 +307,7 @@ func parseCallbackQuery(rawInput string) (url.Values, error) {
 	if err != nil {
 		return nil, flowErr("ROBIN_CALLBACK_INVALID", "回调链接格式无效", http.StatusBadRequest)
 	}
-	return parsed.Query(), nil
-}
-
-// RestoreManualFlowFromCallback 从自包含的加密 state 恢复 PKCE 流程，可用于服务重启后的环境变量自动导入。
-func RestoreManualFlowFromCallback(parentCtx context.Context, cfg Config, callbackURL, stateSecret string) (*LoopbackFlow, string, error) {
-	q, err := parseCallbackQuery(callbackURL)
-	if err != nil {
-		return nil, "", err
-	}
-	payload, err := openOAuthState(stateSecret, q.Get("state"))
-	if err != nil {
-		return nil, "", err
-	}
-	ResolveOAuthClient(&cfg)
-	if cfg.ClientID == "" {
-		return nil, "", flowErr("ROBIN_OAUTH_CLIENT_REQUIRED", "未配置 Google OAuth Client ID", http.StatusBadRequest)
-	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 15 * time.Second}
-	}
-	cfg.NativeLoopback = true
-	cfg.RedirectHost = "127.0.0.1"
-	cfg.Port = 18765
-	cfg.Timeout = time.Until(time.Unix(payload.ExpiresAt, 0))
-	if cfg.Timeout <= 0 {
-		return nil, "", flowErr("ROBIN_OAUTH_EXPIRED", "Google OAuth 授权回调已过期，请重新生成授权链接", http.StatusRequestTimeout)
-	}
-	ctx, cancel := context.WithDeadline(parentCtx, time.Unix(payload.ExpiresAt, 0))
-	flow := &LoopbackFlow{
-		AuthorizationURL: "",
-		RedirectURI:      payload.RedirectURI,
-		State:            q.Get("state"),
-		cfg:              cfg,
-		verifier:         payload.Verifier,
-		ctx:              ctx,
-		cancel:           cancel,
-		doneCh:           make(chan struct{}),
-	}
-	go func() {
-		<-ctx.Done()
-		flow.Close("ROBIN_OAUTH_EXPIRED")
-	}()
-	return flow, payload.Metadata, nil
-}
-
-// CompleteCallbackURL 解析用户粘贴的回调链接或查询串并完成令牌交换。
-func (f *LoopbackFlow) CompleteCallbackURL(rawInput string) (*TokenSet, error) {
-	q, err := parseCallbackQuery(rawInput)
-	if err != nil {
-		return nil, err
-	}
-	return f.completeFromQuery(q)
+	return f.completeFromQuery(parsed.Query())
 }
 
 func (f *LoopbackFlow) completeFromQuery(q url.Values) (*TokenSet, error) {

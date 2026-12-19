@@ -64,39 +64,6 @@ func TestPKCELoopbackAndManualCallbackPaste(t *testing.T) {
 	}
 }
 
-func TestOAuthStateCanRestoreManualFlowAfterRestart(t *testing.T) {
-	const secret = "stable-render-oauth-state-secret-012345"
-	metadata := `{"flow_id":"flow_test123","target_account_id":"","accept_terms":true}`
-	flow, err := StartManualFlow(context.Background(), Config{
-		ClientID:      "test-client.apps.googleusercontent.com",
-		StateSecret:   secret,
-		StateMetadata: metadata,
-		Timeout:       5 * time.Minute,
-	})
-	if err != nil {
-		t.Fatalf("StartManualFlow failed: %v", err)
-	}
-	defer flow.Close("ROBIN_TEST_CLOSED")
-
-	callback := flow.RedirectURI + "/?code=one-time-code&state=" + url.QueryEscape(flow.State)
-	restored, gotMetadata, err := RestoreManualFlowFromCallback(context.Background(), Config{
-		ClientID: "test-client.apps.googleusercontent.com",
-	}, callback, secret)
-	if err != nil {
-		t.Fatalf("RestoreManualFlowFromCallback failed: %v", err)
-	}
-	defer restored.Close("ROBIN_TEST_CLOSED")
-	if restored.State != flow.State || restored.RedirectURI != flow.RedirectURI {
-		t.Fatalf("restored flow does not match original flow")
-	}
-	if gotMetadata != metadata {
-		t.Fatalf("metadata mismatch: got %q want %q", gotMetadata, metadata)
-	}
-	if _, _, err := RestoreManualFlowFromCallback(context.Background(), Config{ClientID: "test-client.apps.googleusercontent.com"}, callback, "a-different-stable-secret-value"); err == nil {
-		t.Fatal("expected invalid state error with a different secret")
-	}
-}
-
 func TestResolveOAuthClientDefaultAndEnvOverride(t *testing.T) {
 	t.Setenv("ROBIN_OAUTH_CLIENT_ID", "")
 	t.Setenv("ROBIN_OAUTH_CLIENT_SECRET", "")
