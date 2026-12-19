@@ -116,6 +116,31 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if recovery, source, loadErr := store.LoadRecoveryBundleFromEnv(); loadErr != nil {
+		return fmt.Errorf("加载 Google 账号恢复文件失败: %w", loadErr)
+	} else if recovery != nil {
+		result, importErr := st.ImportRecoveryBundle(*recovery)
+		if importErr != nil {
+			return fmt.Errorf("恢复 Google 账号失败: %w", importErr)
+		}
+		log.Printf("已从 %s 恢复 Google 账号：新增 %d，补回缺失凭据 %d，已有账号 %d", source, result.Added, result.TokensRestored, result.AlreadyPresent)
+	} else if source != "" {
+		log.Printf("未找到账号恢复文件 %s；本次按首次启动处理，完成 OAuth 后请在控制台导出恢复文件", source)
+	}
+
+	apiKey := strings.TrimSpace(os.Getenv("ROBIN_API_KEY"))
+	if apiKey == "" {
+		if keyFile := strings.TrimSpace(os.Getenv("ROBIN_API_KEY_FILE")); keyFile != "" {
+			if raw, readErr := os.ReadFile(keyFile); readErr == nil {
+				apiKey = strings.TrimSpace(string(raw))
+			} else {
+				return fmt.Errorf("read ROBIN_API_KEY_FILE: %w", readErr)
+			}
+		}
+	}
+	if err := st.EnsureStaticAPIKey(apiKey); err != nil {
+		return err
+	}
 
 	cfg, err := st.UpdateSettings(func(s *store.Settings) error {
 		if h := strings.TrimSpace(*hostFlag); h != "" {
@@ -165,6 +190,14 @@ func runServe(args []string) error {
 		}
 		if v := strings.TrimSpace(os.Getenv("ROBIN_LOG_LEVEL")); v != "" {
 			s.LogLevel = v
+		}
+		// Explicit Render environment variables take precedence over credentials
+		// restored from a recovery file or saved in the local state.
+		if v := strings.TrimSpace(os.Getenv("ROBIN_OAUTH_CLIENT_ID")); v != "" {
+			s.OAuthClientID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("ROBIN_OAUTH_CLIENT_SECRET")); v != "" {
+			s.OAuthClientSecret = v
 		}
 		return nil
 	})
@@ -220,6 +253,9 @@ func runServe(args []string) error {
 	defer bgCancel()
 	if srv.Updater != nil {
 		srv.Updater.StartBackgroundCheck(bgCtx, 3*time.Second)
+	}
+	if eng.Catalog != nil {
+		eng.Catalog.StartBackgroundSync(bgCtx, 4*time.Second)
 	}
 	srv.StartUpgradeReprobeIfNeeded(bgCtx)
 

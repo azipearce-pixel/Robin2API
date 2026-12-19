@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -91,9 +93,24 @@ func TestAdminModelsSyncDynamicCatalogAliasAndAttributionLog(t *testing.T) {
 	apiSrv := httptest.NewServer(srv.Handler())
 	defer apiSrv.Close()
 
-	// 1. Render 版控制台免管理员密码，直接触发 POST /api/admin/models/sync。
-	adminCli := http.DefaultClient
+	// 1. 管理员登录并触发 POST /api/admin/models/sync
+	jar, _ := cookiejar.New(nil)
+	adminCli := &http.Client{Jar: jar}
+	loginResp, err := adminCli.Post(apiSrv.URL+"/api/console/auth/login", "application/json", strings.NewReader(`{"password":"adminpass123"}`))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	var loginOut struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginOut)
+	loginResp.Body.Close()
+	if loginResp.StatusCode != 200 || loginOut.CSRFToken == "" {
+		t.Fatalf("login failed: status=%d csrf=%q", loginResp.StatusCode, loginOut.CSRFToken)
+	}
+
 	syncReq, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/admin/models/sync", nil)
+	syncReq.Header.Set("X-CSRF-Token", loginOut.CSRFToken)
 	syncResp, err := adminCli.Do(syncReq)
 	if err != nil {
 		t.Fatalf("POST /api/admin/models/sync: %v", err)

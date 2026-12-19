@@ -2,7 +2,7 @@ services:
   - type: web
     name: robin2api-render
     runtime: docker
-    plan: 0.5c-512mb
+    plan: free
     region: oregon
     dockerfilePath: ./Dockerfile
     dockerContext: .
@@ -15,7 +15,9 @@ services:
         value: info
       - key: ROBIN_ADMIN_PASSWORD
         sync: false
-    disk:
-      name: robin2api-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: ROBIN_API_KEY
+        sync: false
+      - key: ROBIN_API_KEY_FILE
+        sync: false
+      - key: ROBIN_ACCOUNTS_FILE
+        value: /etc/secrets/robin_accounts.json

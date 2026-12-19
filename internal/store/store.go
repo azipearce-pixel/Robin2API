@@ -50,21 +50,21 @@ type AccountRecord struct {
 
 // PublicAccountView strips sensitive tokens for safe JSON rendering in Admin UI and APIs.
 type PublicAccountView struct {
-	ID            string                       `json:"id"`
-	Email         string                       `json:"email"`
-	Label         string                       `json:"label"`
-	Enabled       bool                         `json:"enabled"`
-	HasRefresh    bool                         `json:"has_refresh"`
-	ExpiresAt     int64                        `json:"expires_at_ms"`
-	CreatedAt     string                       `json:"created_at"`
-	UpdatedAt     string                       `json:"updated_at"`
-	Subscription  oauth.SubscriptionInfo       `json:"subscription"`
-	Terms         oauth.TermsInfo              `json:"terms"`
-	Quota         oauth.QuotaInfo              `json:"quota"`
-	ModelStates   map[string]ModelVerification `json:"model_states"`
-	LastErrorCode string                       `json:"last_error_code,omitempty"`
-	LastErrorAt   int64                        `json:"last_error_at,omitempty"`
-	NeedsReconnect bool                        `json:"needs_reconnect"`
+	ID             string                       `json:"id"`
+	Email          string                       `json:"email"`
+	Label          string                       `json:"label"`
+	Enabled        bool                         `json:"enabled"`
+	HasRefresh     bool                         `json:"has_refresh"`
+	ExpiresAt      int64                        `json:"expires_at_ms"`
+	CreatedAt      string                       `json:"created_at"`
+	UpdatedAt      string                       `json:"updated_at"`
+	Subscription   oauth.SubscriptionInfo       `json:"subscription"`
+	Terms          oauth.TermsInfo              `json:"terms"`
+	Quota          oauth.QuotaInfo              `json:"quota"`
+	ModelStates    map[string]ModelVerification `json:"model_states"`
+	LastErrorCode  string                       `json:"last_error_code,omitempty"`
+	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
+	NeedsReconnect bool                         `json:"needs_reconnect"`
 }
 
 // APIKeyRecord stores a client bearer token (hash for auth + secret for local admin re-copy).
@@ -641,6 +641,44 @@ func (s *Store) CreateAPIKey(name string) (*APIKeyRecord, string, error) {
 	}
 	copyRec := *rec
 	return &copyRec, plain, nil
+}
+
+// EnsureStaticAPIKey registers or refreshes a user-supplied API key without exposing its plaintext in the console.
+// The key is sourced from deployment configuration and is authoritative on every startup.
+func (s *Store) EnsureStaticAPIKey(token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil
+	}
+	if len(token) < 16 || len(token) > 512 {
+		return errors.New("store: ROBIN_API_KEY must contain 16-512 characters")
+	}
+	digest := sha256Hex(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, rec := range s.state.APIKeys {
+		if rec != nil && rec.Name == "deployment-env" {
+			rec.Hash = digest
+			rec.Secret = ""
+			rec.Prefix = token[:minInt(8, len(token))] + "..."
+			rec.Revoked = false
+			if err := s.saveLocked(); err != nil {
+				return err
+			}
+			return nil
+		}
+		_ = id
+	}
+	rec := &APIKeyRecord{ID: "key_env", Name: "deployment-env", Prefix: token[:minInt(8, len(token))] + "...", Hash: digest, CreatedAt: time.Now().Format("2006-01-02 15:04:05")}
+	s.state.APIKeys[rec.ID] = rec
+	return s.saveLocked()
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // AuthenticateAPIKey verifies a bearer token (both vk- and legacy rk- keys) and returns the matching non-revoked APIKeyRecord.
