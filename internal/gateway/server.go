@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -18,23 +19,26 @@ import (
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.2.3"
+const Version = "1.2.4"
 
 // Server 统一提供 OpenAI、Responses、Anthropic Messages、MCP、管理台 API 与内嵌网页端。
 type Server struct {
-	Engine       *engine.Engine
-	Logger       *logging.Logger
-	Updater      *updater.Checker
-	Usage        *usage.Tracker
-	StartedAt    time.Time
-	UserInfoURL  string // optional override for tests
-	ProxyTestURL string // optional override for tests
+	Engine           *engine.Engine
+	Logger           *logging.Logger
+	Updater          *updater.Checker
+	Usage            *usage.Tracker
+	StartedAt        time.Time
+	UserInfoURL      string // optional override for tests
+	ProxyTestURL     string // optional override for tests
+	ConfiguredAPIKey string // optional bearer key from Render env/Secret File
+	OAuthStateSecret string // stable secret used to recover pending OAuth PKCE state after restarts
 
 	handler       http.Handler
 	sessionMu     sync.Mutex
 	sessions      map[string]*adminSession
 	flowMu        sync.Mutex
 	flows         map[string]*managedOAuthFlow
+	callbackMu    sync.Mutex
 	reqMu         sync.Mutex
 	reqDay        string
 	todayRequests int64
@@ -64,13 +68,26 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 		}
 	}
 	s := &Server{
-		Engine:    eng,
-		Logger:    logger,
-		Updater:   updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
-		Usage:     usageTracker,
-		StartedAt: time.Now(),
-		sessions:  make(map[string]*adminSession),
-		flows:     make(map[string]*managedOAuthFlow),
+		Engine:           eng,
+		Logger:           logger,
+		Updater:          updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
+		Usage:            usageTracker,
+		StartedAt:        time.Now(),
+		ConfiguredAPIKey: loadConfiguredSecret("ROBIN_API_KEY", "ROBIN_API_KEY_FILE"),
+		OAuthStateSecret: loadConfiguredSecret("ROBIN_OAUTH_STATE_SECRET", "ROBIN_OAUTH_STATE_SECRET_FILE"),
+		sessions:         make(map[string]*adminSession),
+		flows:            make(map[string]*managedOAuthFlow),
+	}
+	if err := validateConfiguredAPIKey(s.ConfiguredAPIKey); err != nil {
+		logger.Warn("Config", "%v；已忽略环境变量 / Secret File API Key", err)
+		s.ConfiguredAPIKey = ""
+	}
+	if err := validateOAuthStateSecret(s.OAuthStateSecret); err != nil {
+		logger.Warn("Config", "%v；将改用 ROBIN_API_KEY 作为 OAuth state 加密密钥", err)
+		s.OAuthStateSecret = ""
+	}
+	if s.OAuthStateSecret == "" {
+		s.OAuthStateSecret = s.ConfiguredAPIKey
 	}
 	mux := http.NewServeMux()
 
@@ -214,7 +231,18 @@ func (s *Server) authenticateBearer(r *http.Request) (*store.APIKeyRecord, bool)
 	if token == "" {
 		return nil, false
 	}
-	rec, ok := s.Engine.Store.AuthenticateAPIKey(token)
+	var rec *store.APIKeyRecord
+	ok := false
+	if s.ConfiguredAPIKey != "" && len(token) == len(s.ConfiguredAPIKey) && subtle.ConstantTimeCompare([]byte(token), []byte(s.ConfiguredAPIKey)) == 1 {
+		prefix := token
+		if len(prefix) > 10 {
+			prefix = prefix[:10]
+		}
+		rec = &store.APIKeyRecord{ID: "render-env", Name: "Render Environment Key", Prefix: prefix}
+		ok = true
+	} else {
+		rec, ok = s.Engine.Store.AuthenticateAPIKey(token)
+	}
 	if ok && r.Method == http.MethodPost {
 		s.recordGatewayRequest()
 	}

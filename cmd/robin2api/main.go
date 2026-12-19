@@ -112,9 +112,14 @@ func runServe(args []string) error {
 		return err
 	}
 
-	st, err := store.Open(*dataDirFlag, os.Getenv("ROBIN_ADMIN_PASSWORD"))
+	st, err := store.Open(*dataDirFlag, "")
 	if err != nil {
 		return err
+	}
+	if cleared, clearErr := st.DisableAdminPassword(); clearErr != nil {
+		return fmt.Errorf("clear legacy administrator password: %w", clearErr)
+	} else if cleared {
+		log.Printf("已清除旧版 state.json 中的管理员密码摘要；Render 管理台现为免密码访问")
 	}
 
 	cfg, err := st.UpdateSettings(func(s *store.Settings) error {
@@ -212,14 +217,16 @@ func runServe(args []string) error {
 	if cfg.OutboundProxy != "" {
 		logger.Info("Startup", "已配置全局出站代理: %s", cfg.OutboundProxy)
 	}
-	if st.NeedsSetup() {
-		logger.Warn("Startup", "首次启动：请打开浏览器访问 http://%s/ 直接设置初始管理员密码", addr)
-	}
+	logger.Info("Startup", "管理台已按 Render 版配置为免管理员密码访问")
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 	if srv.Updater != nil {
 		srv.Updater.StartBackgroundCheck(bgCtx, 3*time.Second)
+	}
+	srv.StartConfiguredOAuthCallback(bgCtx)
+	if eng.Catalog != nil {
+		eng.Catalog.StartBackgroundSync(bgCtx, 4*time.Second)
 	}
 	srv.StartUpgradeReprobeIfNeeded(bgCtx)
 

@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestDisableAdminPasswordClearsLegacyCredentials(t *testing.T) {
+	st, err := Open(t.TempDir(), "legacy-admin-pass")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !st.VerifyAdminPassword("legacy-admin-pass") {
+		t.Fatal("expected legacy password to be set before clearing")
+	}
+	changed, err := st.DisableAdminPassword()
+	if err != nil || !changed {
+		t.Fatalf("DisableAdminPassword: changed=%v err=%v", changed, err)
+	}
+	if st.VerifyAdminPassword("legacy-admin-pass") || !st.NeedsSetup() {
+		t.Fatal("expected legacy password to be removed")
+	}
+	changed, err = st.DisableAdminPassword()
+	if err != nil || changed {
+		t.Fatalf("second DisableAdminPassword should be a no-op: changed=%v err=%v", changed, err)
+	}
+}
+
 func TestStoreLifecycleAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir, "secret-admin-pass")

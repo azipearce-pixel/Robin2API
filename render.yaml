@@ -13,8 +13,6 @@ services:
         value: /var/data
       - key: ROBIN_LOG_LEVEL
         value: info
-      - key: ROBIN_ADMIN_PASSWORD
-        sync: false
     disk:
       name: robin2api-data
       mountPath: /var/data

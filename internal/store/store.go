@@ -50,33 +50,34 @@ type AccountRecord struct {
 
 // PublicAccountView strips sensitive tokens for safe JSON rendering in Admin UI and APIs.
 type PublicAccountView struct {
-	ID            string                       `json:"id"`
-	Email         string                       `json:"email"`
-	Label         string                       `json:"label"`
-	Enabled       bool                         `json:"enabled"`
-	HasRefresh    bool                         `json:"has_refresh"`
-	ExpiresAt     int64                        `json:"expires_at_ms"`
-	CreatedAt     string                       `json:"created_at"`
-	UpdatedAt     string                       `json:"updated_at"`
-	Subscription  oauth.SubscriptionInfo       `json:"subscription"`
-	Terms         oauth.TermsInfo              `json:"terms"`
-	Quota         oauth.QuotaInfo              `json:"quota"`
-	ModelStates   map[string]ModelVerification `json:"model_states"`
-	LastErrorCode string                       `json:"last_error_code,omitempty"`
-	LastErrorAt   int64                        `json:"last_error_at,omitempty"`
-	NeedsReconnect bool                        `json:"needs_reconnect"`
+	ID             string                       `json:"id"`
+	Email          string                       `json:"email"`
+	Label          string                       `json:"label"`
+	Enabled        bool                         `json:"enabled"`
+	HasRefresh     bool                         `json:"has_refresh"`
+	ExpiresAt      int64                        `json:"expires_at_ms"`
+	CreatedAt      string                       `json:"created_at"`
+	UpdatedAt      string                       `json:"updated_at"`
+	Subscription   oauth.SubscriptionInfo       `json:"subscription"`
+	Terms          oauth.TermsInfo              `json:"terms"`
+	Quota          oauth.QuotaInfo              `json:"quota"`
+	ModelStates    map[string]ModelVerification `json:"model_states"`
+	LastErrorCode  string                       `json:"last_error_code,omitempty"`
+	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
+	NeedsReconnect bool                         `json:"needs_reconnect"`
 }
 
 // APIKeyRecord stores a client bearer token (hash for auth + secret for local admin re-copy).
 type APIKeyRecord struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Prefix     string `json:"prefix"`
-	Secret     string `json:"secret,omitempty"`
-	Hash       string `json:"hash"`
-	CreatedAt  string `json:"created_at"`
-	LastUsedAt string `json:"last_used_at,omitempty"`
-	Revoked    bool   `json:"revoked"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Prefix            string `json:"prefix"`
+	Secret            string `json:"secret,omitempty"`
+	Hash              string `json:"hash"`
+	CreatedAt         string `json:"created_at"`
+	LastUsedAt        string `json:"last_used_at,omitempty"`
+	Revoked           bool   `json:"revoked"`
+	ManagedExternally bool   `json:"managed_externally,omitempty"`
 }
 
 // Settings holds runtime-configurable gateway options persisted to state.
@@ -241,6 +242,22 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 		_ = s.saveLocked()
 	}
 	return s, nil
+}
+
+// DisableAdminPassword clears any legacy administrator password from persisted state.
+// The Render deployment uses password-free console access and no longer authenticates it.
+func (s *Store) DisableAdminPassword() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.AdminPasswordSalt == "" && s.state.AdminPasswordHash == "" {
+		return false, nil
+	}
+	s.state.AdminPasswordSalt = ""
+	s.state.AdminPasswordHash = ""
+	if err := s.saveLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // NeedsSetup reports true when no admin password has been configured yet (first-run Web UI wizard).
