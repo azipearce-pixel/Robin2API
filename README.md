@@ -43,6 +43,8 @@ Render Free 没有持久化磁盘，`/var/data/state.json` 会在休眠、重启
 1. 打开你自己的 GitHub Fork 仓库。
 2. 下载本更新包并解压，进入其中的 `Robin2API-main/` 目录。
 3. 将该目录内的**全部文件和文件夹**覆盖/更新到 GitHub 仓库根目录（不要把 `Robin2API-main` 这一层目录再套进去）。其中包括上游 v1.2.4 的 Go 源码、Web 管理后台、Android 客户端，以及 `Dockerfile`、`docker-entrypoint.sh`、`render.yaml`、`.dockerignore` 等 Render 部署文件。
+
+**特别注意：** 本版包含 `internal/gateway/render_config.go` 的替换文件。你的旧 GitHub 仓库可能保留了早期未完成的回调 URL 自动导入代码；必须用本包中的同路径文件覆盖旧文件，否则 Go 编译仍会出现 `StateSecret`、`OAuthStateSecret`、`callbackMu` 等未定义错误。
 4. 提交并推送到 GitHub，Render 检测到提交后会按 `render.yaml` 自动重新构建和部署。
 
 如果你还没有 Fork，可先 Fork 原项目 <https://github.com/VVVVVVVILK/Robin2API>，再按以上步骤将更新包中的全部内容放到仓库根目录。
